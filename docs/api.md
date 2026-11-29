@@ -108,8 +108,7 @@ its settings from `https://patient.labcorp.com/assets/environment.json`
 
 ### The session, as labcorp keeps it
 
-From the web app's code (`main.<hash>.js`, 2026-11-19), confirmed by the
-first signed-in capture (2026-11-29).
+From the web app's code (`main.<hash>.js`, 2026-11-19), confirmed on the live site.
 
 - The Okta client is built with `tokenManager: {autoRenew: false,
   autoRemove: false, syncStorage: false}`. It keeps its tokens in
