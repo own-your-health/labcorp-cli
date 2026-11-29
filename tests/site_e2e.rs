@@ -29,6 +29,11 @@ const RENEWED: &str = "dummy-renewed-token";
 /// The Okta cookie whose session still lasts, and one whose has ended.
 const OKTA_LIVE: &str = "idx=dummy-okta-live; DT=dummy-device";
 const OKTA_ENDED: &str = "idx=dummy-okta-ended; DT=dummy-device";
+/// The API session cookie the server accepts, the one its sign-in sets, and
+/// one whose session has ended.
+const API_LIVE: &str = "patientPortalSessionId=dummy-api-live";
+const API_OPENED: &str = "patientPortalSessionId=dummy-api-opened";
+const API_ENDED: &str = "patientPortalSessionId=dummy-api-ended";
 /// A PDF as `verify_pdf` sees one; never a tracked file.
 const PDF: &[u8] = b"%PDF-1.4\n% SYNTHETIC TEST DATA - NOT A REAL REPORT\n%%EOF\n";
 
@@ -265,8 +270,30 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, plan: &Mutex<Plan>) {
         json(&mut stream, 401, r#"{"message":"Unauthorized"}"#);
         return;
     }
+    if path == "/protected/patients/current/login" {
+        if method != "POST" {
+            json(&mut stream, 405, "{}");
+            return;
+        }
+        respond(
+            &mut stream,
+            200,
+            &[
+                ("Content-Type", "application/json".into()),
+                ("Set-Cookie", format!("{API_OPENED}; Path=/; Secure; HttpOnly")),
+            ],
+            b"{}",
+        );
+        return;
+    }
     if method != "GET" {
         json(&mut stream, 405, "{}");
+        return;
+    }
+    let cookie = headers.get("cookie").cloned().unwrap_or_default();
+    let origin = headers.get("origin").map(String::as_str) == Some("https://patient.labcorp.com");
+    if !origin || !cookie.split("; ").any(|c| c == API_LIVE || c == API_OPENED) {
+        json(&mut stream, 403, r#"{"message": "Unauthorized access", "error": ""}"#);
         return;
     }
     match path.as_str() {
@@ -319,8 +346,9 @@ fn results_list(plan: &Plan) -> String {
     list.to_string()
 }
 
-/// A kept session: its access token, renewal time and Okta cookies.
-type KeptSession = (String, Option<String>, Option<String>);
+/// A kept session: its access token, renewal time, Okta cookies and API
+/// cookies.
+type KeptSession = (String, Option<String>, Option<String>, Option<String>);
 
 /// The sessions a client kept.
 #[derive(Default)]
@@ -332,6 +360,7 @@ impl Keep for Kept {
             s.access_token.expose().to_string(),
             s.renewed_at.clone(),
             s.okta_cookies.as_ref().map(|c| c.expose().to_string()),
+            s.api_cookies.as_ref().map(|c| c.expose().to_string()),
         ));
         Ok(())
     }
@@ -342,7 +371,7 @@ fn session(token: &str, expires_at: u64, okta: Option<&str>) -> Session {
         access_token: Secret::new(token.to_string()),
         expires_at,
         okta_cookies: okta.map(|c| Secret::new(c.to_string())),
-        api_cookies: Some(Secret::new("dummy_api=1".to_string())),
+        api_cookies: Some(Secret::new(API_LIVE.to_string())),
         user_agent: Some(AGENT.into()),
         captured_at: "2026-01-01T00:00:00Z".into(),
         renewed_at: None,
@@ -500,7 +529,7 @@ fn an_export_carries_the_persons_results_values_and_pdfs() {
     for s in server.seen() {
         assert_eq!(s.method, "GET", "{}", s.target);
         assert_eq!(s.headers["authorization"], format!("Bearer {LIVE}"));
-        assert_eq!(s.headers["cookie"], "dummy_api=1");
+        assert_eq!(s.headers["cookie"], API_LIVE);
         assert_eq!(s.headers["user-agent"], AGENT);
         assert_eq!(s.headers["origin"], "https://patient.labcorp.com");
         assert!(!s.target.starts_with("/oauth2"));
@@ -594,8 +623,94 @@ fn a_refused_token_is_renewed_once_and_the_read_retried() {
     assert!(t.complete);
     let seen = server.seen();
     assert_eq!(seen[0].headers["authorization"], "Bearer dummy-stale-token");
+    // The refused read, the API sign-in it refused too, Okta's renewal, the
+    // API sign-in with the new token, and the read again.
+    let steps: Vec<_> = seen
+        .iter()
+        .take(6)
+        .map(|s| format!("{} {}", s.method, s.target.split('?').next().unwrap()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "GET /protected/patients/current",
+            "POST /protected/patients/current/login",
+            "GET /oauth2/default/v1/authorize",
+            "POST /oauth2/default/v1/token",
+            "POST /protected/patients/current/login",
+            "GET /protected/patients/current",
+        ]
+    );
     assert_eq!(seen.iter().filter(|s| s.target.contains("/v1/token")).count(), 1);
-    assert_eq!(kept.0.lock().unwrap().len(), 1);
+    let kept = kept.0.lock().unwrap();
+    assert_eq!(kept.len(), 2, "the renewed token, then the new API session");
+    assert_eq!(kept[1].0, RENEWED);
+    assert_eq!(kept[1].3.as_deref(), Some(API_OPENED));
+}
+
+/// The API judges a read by its session cookie: with none stored, the
+/// client opens a session the way the web app does before its first read.
+#[test]
+fn a_session_without_the_api_cookie_opens_one_first() {
+    let server = Server::start();
+    let kept = Kept::default();
+    let mut s = session(LIVE, FAR, Some(OKTA_LIVE));
+    s.api_cookies = None;
+    let (_, t) = export(&server, s, &kept, "SYNP000001");
+    assert!(t.complete);
+    let seen = server.seen();
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].target, "/protected/patients/current/login");
+    assert_eq!(seen[0].headers["authorization"], format!("Bearer {LIVE}"));
+    assert_eq!(seen[0].body, "");
+    assert_eq!(seen.iter().filter(|s| s.method == "POST").count(), 1);
+    for s in seen.iter().skip(1) {
+        assert_eq!(s.headers["cookie"], API_OPENED);
+    }
+    assert!(!seen.iter().any(|s| s.target.contains("/oauth2/")), "no renewal");
+    let kept = kept.0.lock().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].3.as_deref(), Some(API_OPENED));
+}
+
+/// An API session that ended (answered 403) is opened again once with the
+/// same token, without asking Okta, and the read retried.
+#[test]
+fn an_ended_api_session_is_opened_again_and_the_read_retried() {
+    let server = Server::start();
+    let kept = Kept::default();
+    let mut s = session(LIVE, FAR, Some(OKTA_LIVE));
+    s.api_cookies = Some(Secret::new(API_ENDED.to_string()));
+    let (_, t) = export(&server, s, &kept, "SYNP000001");
+    assert!(t.complete);
+    let seen = server.seen();
+    assert_eq!(seen[0].headers["cookie"], API_ENDED);
+    assert_eq!(seen[1].target, "/protected/patients/current/login");
+    assert_eq!(seen[2].headers["cookie"], API_OPENED);
+    assert_eq!(seen.iter().filter(|s| s.method == "POST").count(), 1);
+    assert!(!seen.iter().any(|s| s.target.contains("/oauth2/")), "no renewal");
+}
+
+/// A 403 that a new API session does not cure is the account's: exit 3,
+/// after one API sign-in.
+#[test]
+fn a_403_after_a_new_api_session_is_exit_3() {
+    let server = Server::start();
+    server.fail_path("/protected/patients/current", 403, true);
+    let kept = Kept::default();
+    let client = Client::new(
+        &profile(),
+        session(LIVE, FAR, Some(OKTA_LIVE)),
+        &kept,
+        server.endpoints(),
+    )
+    .unwrap();
+    let mut site = Site::new(client, true);
+    let e = site.household().err().unwrap();
+    assert_eq!(e.exit_code(), 3);
+    let seen = server.seen();
+    assert_eq!(seen.iter().filter(|s| s.method == "POST").count(), 1);
+    assert_eq!(seen.len(), 3, "the read, one API sign-in, the read again");
 }
 
 #[test]

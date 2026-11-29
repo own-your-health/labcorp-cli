@@ -17,7 +17,7 @@ use pk_cli_browser::{BrowserError, Capture, Captured, Confirm, HostRule, JarCook
 use pk_cli_config::profile::ProfileName;
 use pk_cli_core::CliError;
 use pk_cli_secrets::Secret;
-use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE};
 
 use crate::cli::BIN;
 use crate::session::Session;
@@ -48,9 +48,14 @@ pub const REDIRECT_URI: &str = "https://patient.labcorp.com/callback";
 /// The scopes the web app asks for.
 pub const SCOPES: &str = "openid profile email";
 
-/// The read that shows a token is a signed-in account's: the account's own
+/// The read that shows a session is a signed-in account's: the account's own
 /// record.
 pub const SESSION_CHECK_PATH: &str = "/protected/patients/current";
+/// Where the web app opens its API session: a `POST` with the access token
+/// as a bearer and no body, answered with the API host's session cookie
+/// (`patientPortalSessionId`). Every other read is judged by that cookie: a
+/// bearer alone is answered 403.
+pub const API_LOGIN_PATH: &str = "/protected/patients/current/login";
 
 /// The expression the capture evaluates in the web app's pages: the access
 /// token and its expiry from Okta's token storage as one JSON string, or
@@ -137,8 +142,14 @@ pub fn parse_token(raw: &str) -> Result<(Secret, u64), CliError> {
 
 /// The `Cookie` header a request to `host` would carry from `jar`: the
 /// host-only cookies of that host and the domain cookies of it or a parent,
-/// at any path. `None` when there are none.
+/// at any path, each name once (the first). `None` when there are none.
+///
+/// Any path, because the API's sign-in cookie
+/// (`__Secure-PatientPortalToken-prod`, a domain cookie of
+/// `cws.labcorp.com`) is scoped to `/protected`, and set again for another
+/// path with the same value.
 pub fn cookie_header_for(jar: &[JarCookie], host: &str) -> Option<Secret> {
+    let mut names = std::collections::HashSet::new();
     let pairs: Vec<String> = jar
         .iter()
         .filter(|c| {
@@ -148,25 +159,31 @@ pub fn cookie_header_for(jar: &[JarCookie], host: &str) -> Option<Secret> {
                 host == c.domain() || host.ends_with(&format!(".{}", c.domain()))
             }
         })
+        .filter(|c| names.insert(c.name().to_string()))
         .map(|c| format!("{}={}", c.name(), c.value().expose()))
         .collect();
     (!pairs.is_empty()).then(|| Secret::new(pairs.join("; ")))
 }
 
-/// The capture's confirm hook: [`confirm_token`] with the candidate's token.
+/// The capture's confirm hook: [`confirm_token`] with the candidate's token
+/// and the API host's cookies, which the web app's own sign-in set.
 pub fn confirm_candidate(candidate: &Captured) -> Confirm {
     let Some(value) = candidate.value() else {
         return Confirm::NotYet("the web app holds no token yet".into());
     };
+    let Some(cookies) = cookie_header_for(candidate.jar(), API_HOST) else {
+        return Confirm::NotYet("the web app has not opened its API session yet".into());
+    };
     match parse_token(value.expose()) {
-        Ok((token, _)) => confirm_token(&token, candidate.user_agent()),
+        Ok((token, _)) => confirm_token(&token, &cookies, candidate.user_agent()),
         Err(e) => Confirm::Fail(e),
     }
 }
 
-/// One read of [`SESSION_CHECK_PATH`] with `token`, judged by [`judge`].
-pub fn confirm_token(token: &Secret, user_agent: Option<&str>) -> Confirm {
-    confirm_at(&format!("{API_BASE}{SESSION_CHECK_PATH}"), token, user_agent)
+/// One read of [`SESSION_CHECK_PATH`] with `token` and the API host's
+/// `cookies`, judged by [`judge`].
+pub fn confirm_token(token: &Secret, cookies: &Secret, user_agent: Option<&str>) -> Confirm {
+    confirm_at(&format!("{API_BASE}{SESSION_CHECK_PATH}"), token, cookies, user_agent)
 }
 
 /// How the answer from [`SESSION_CHECK_PATH`] shows a signed-in account:
@@ -193,7 +210,7 @@ pub fn judge(status: u16, content_type: Option<&str>, body: &[u8]) -> Confirm {
 
 /// [`confirm_token`]'s read of `url`, apart from the constant so the tests
 /// can point it at a local server.
-fn confirm_at(url: &str, token: &Secret, user_agent: Option<&str>) -> Confirm {
+fn confirm_at(url: &str, token: &Secret, cookies: &Secret, user_agent: Option<&str>) -> Confirm {
     let what = format!("GET {SESSION_CHECK_PATH}");
     let client = match client(user_agent) {
         Ok(client) => client,
@@ -203,9 +220,17 @@ fn confirm_at(url: &str, token: &Secret, user_agent: Option<&str>) -> Confirm {
         return Confirm::Fail(CliError::Other("the access token is not a valid header value".into()));
     };
     bearer.set_sensitive(true);
+    let Ok(mut cookie) = HeaderValue::from_str(cookies.expose()) else {
+        return Confirm::Fail(CliError::Other(
+            "the API host's cookies are not a valid header value".into(),
+        ));
+    };
+    cookie.set_sensitive(true);
     let answer = match client
         .get(url)
         .header(AUTHORIZATION, bearer)
+        .header(COOKIE, cookie)
+        .header("Origin", format!("https://{HOST}"))
         .header(ACCEPT, "application/json")
         .send()
     {
@@ -292,6 +317,20 @@ mod tests {
             "visitor=dummy-visitor; api=dummy-api"
         );
         assert!(cookie_header_for(&jar[..2], API_HOST).is_none());
+    }
+
+    #[test]
+    fn a_domain_cookie_set_at_two_paths_goes_once() {
+        let jar = vec![
+            JarCookie::for_test("sign_in", "dummy-one", ".cws.labcorp.com", false, "/protected"),
+            JarCookie::for_test("sign_in", "dummy-one", ".cws.labcorp.com", false, "/other"),
+            JarCookie::for_test("api", "dummy-api", "portal-api.patient.cws.labcorp.com", true, "/"),
+        ];
+        assert_eq!(
+            cookie_header_for(&jar, API_HOST).unwrap().expose(),
+            "sign_in=dummy-one; api=dummy-api"
+        );
+        assert!(cookie_header_for(&jar, LOGIN_HOST).is_none());
     }
 
     #[test]

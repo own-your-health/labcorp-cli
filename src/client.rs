@@ -3,15 +3,20 @@
 //! session").
 //!
 //! Each read sends the stored access token as a bearer, the API host's own
-//! cookies, and the browser's user agent. An access token past its expiry,
-//! or one the API answers 401, is renewed the way the web app renews it: an
-//! authorization request with `prompt=none` that Okta answers from its own
-//! session cookie, exchanged with PKCE for a new token. No password is ever
-//! involved. When Okta's session has ended too, the answer is exit 3 with
-//! the sign-in that starts a new one.
+//! cookies, and the browser's user agent. The API judges a read by its
+//! session cookie, which the web app gets by posting the access token to
+//! [`site::API_LOGIN_PATH`]; the client does the same when it holds no API
+//! cookie, and once more when a read is answered 401 or 403.
+//!
+//! An access token past its expiry, or one that API sign-in refuses, is
+//! renewed the way the web app renews it: an authorization request with
+//! `prompt=none` that Okta answers from its own session cookie, exchanged
+//! with PKCE for a new token. No password is ever involved. When Okta's
+//! session has ended too, the answer is exit 3 with the sign-in that starts
+//! a new one.
 //!
 //! Reads are paced ([`PACE`]) and never retried on their own, past the one
-//! retry after a renewal.
+//! retry after a new API session.
 
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -85,8 +90,11 @@ pub struct Client<'k> {
     session: Session,
     keep: &'k dyn Keep,
     last: Option<Instant>,
-    /// Whether this run renewed the token already: a 401 is retried once.
+    /// Whether this run renewed the token already: Okta is asked once.
     renewed: bool,
+    /// Whether this run opened an API session already: a 401 or 403 is
+    /// retried once, after a new one.
+    api_opened: bool,
     /// The first renewal failure. Every later read returns it at once
     /// instead of asking Okta again.
     failed: Option<CliError>,
@@ -121,6 +129,7 @@ impl<'k> Client<'k> {
             keep,
             last: None,
             renewed: false,
+            api_opened: false,
             failed: None,
         })
     }
@@ -156,19 +165,95 @@ impl<'k> Client<'k> {
         Ok(a)
     }
 
-    /// One read, renewing the token first when it is due and once more on a
-    /// 401. The answer is not judged.
+    /// One read, renewing the token first when it is due, opening an API
+    /// session first when there is none, and once more on a 401 or 403. The
+    /// answer is not judged.
     pub fn get(&mut self, path: &str, accept: &str, max: u64) -> Result<Answer, CliError> {
         let url = self.url(path)?;
         if self.session.expired(crate::time::now(), SKEW) {
             self.renew()?;
         }
+        if self.session.api_cookies.is_none() {
+            self.open_api_session()?;
+        }
         let a = self.send(&url, accept, max)?;
-        if a.status == 401 && !self.renewed {
-            self.renew()?;
+        if matches!(a.status, 401 | 403) && !self.api_opened {
+            self.open_api_session()?;
             return self.send(&url, accept, max);
         }
         Ok(a)
+    }
+
+    /// A new API session, the way the web app opens one: the access token
+    /// posted to [`site::API_LOGIN_PATH`], whose answer sets the API host's
+    /// cookies. A token it refuses is renewed once and posted again. The
+    /// session with its new cookies is kept at once.
+    fn open_api_session(&mut self) -> Result<(), CliError> {
+        self.api_opened = true;
+        let url = self.url(site::API_LOGIN_PATH)?;
+        let mut answer = self.post_login(&url)?;
+        if matches!(answer.0, 401 | 403) && !self.renewed {
+            self.renew()?;
+            answer = self.post_login(&url)?;
+        }
+        let (status, set) = answer;
+        let what = format!("POST {}", site::API_LOGIN_PATH);
+        match status {
+            200..=299 => {}
+            401 | 403 => {
+                return Err(
+                    CliError::Auth(format!("{what} answered {status}: the session was not accepted"))
+                        .because(Reason::CredentialRefused)
+                        .with_remedy(format!(
+                            "{BIN} auth login --browser --profile {} --overwrite",
+                            self.profile
+                        )),
+                )
+            }
+            429 => return Err(CliError::Upstream(format!("{what} answered HTTP 429")).because(RATE_LIMITED)),
+            s => return Err(CliError::Upstream(format!("{what} answered HTTP {s}"))),
+        }
+        let Some(cookies) = set else {
+            return Err(CliError::Upstream(format!(
+                "{what} answered without the API's session cookie"
+            )));
+        };
+        self.session.api_cookies = Some(Secret::new(cookies));
+        self.keep.keep(&self.profile, &self.session)
+    }
+
+    /// One `POST` to the API sign-in: its status, and the API host's cookies
+    /// with the answer's `Set-Cookie`s applied when it set any.
+    fn post_login(&mut self, url: &str) -> Result<(u16, Option<String>), CliError> {
+        self.pace();
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", self.session.access_token.expose()))
+            .map_err(|_| CliError::Other("the stored access token is not a header value".into()))?;
+        bearer.set_sensitive(true);
+        let mut req = self
+            .http
+            .post(url)
+            .header(AUTHORIZATION, bearer)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header("Origin", format!("https://{}", site::HOST));
+        if let Some(ua) = &self.session.user_agent {
+            req = req.header(reqwest::header::USER_AGENT, ua.as_str());
+        }
+        let resp = req.body("").send().map_err(|e| {
+            CliError::Upstream(format!(
+                "POST {} got no answer: {}",
+                site::API_LOGIN_PATH,
+                e.without_url()
+            ))
+            .because(UNREACHABLE)
+        })?;
+        let old = self
+            .session
+            .api_cookies
+            .as_ref()
+            .map(|c| c.expose().to_string())
+            .unwrap_or_default();
+        Ok((resp.status().as_u16(), merge_set_cookies(&old, resp.headers())))
     }
 
     /// The URL of `path` (a path under the API base, or a URL on its host).
