@@ -9,10 +9,13 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   `https://patient.labcorp.com` in the Chrome window `auth login --browser`
   opens, where the person signs in on Labcorp's own page;
   `https://portal-api.patient.cws.labcorp.com` for the reads, every one a
-  `GET`, one at a time and at least 400 ms apart, with a 30-second limit and
-  no redirect followed; and `https://login-patient.labcorp.com` to renew an
-  expired access token from the sign-in session (an authorize request with
-  `prompt=none` and PKCE, then the token exchange). `labcorp api` is held to
+  `GET`, and the one `POST` that opens the API's session the way the web
+  app does (the access token to `/protected/patients/current/login`, no
+  body; the cookies it sets are kept with the session), one at a time and
+  at least 400 ms apart, with a 30-second limit and no redirect followed;
+  and `https://login-patient.labcorp.com` to renew an expired access token
+  from the sign-in session (an authorize request with `prompt=none` and
+  PKCE, then the token exchange). `labcorp api` is held to
   the same: `GET` only, on the API's origin only, checked before anything is
   sent.
 - Stores one credential per profile, its session: the access token and its

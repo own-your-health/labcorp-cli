@@ -55,6 +55,9 @@ pub const UNREACHABLE: Reason = Reason::Provider("unreachable");
 /// answered an error). The token stays expired, so every later read would
 /// fail too.
 pub const RENEWAL_FAILED: Reason = Reason::Provider("renewal_failed");
+/// Opening an API session failed some other way (the login answered an
+/// error, or no cookie). Every later read would fail too.
+pub const API_LOGIN_FAILED: Reason = Reason::Provider("api_login_failed");
 
 /// Where the client sends its requests: the real hosts, or a test server.
 #[derive(Debug, Clone)]
@@ -92,11 +95,12 @@ pub struct Client<'k> {
     last: Option<Instant>,
     /// Whether this run renewed the token already: Okta is asked once.
     renewed: bool,
-    /// Whether this run opened an API session already: a 401 or 403 is
-    /// retried once, after a new one.
+    /// Whether an API session was opened since the last read that passed:
+    /// a 401 or 403 is retried once after a new one, and not again until a
+    /// read passes.
     api_opened: bool,
-    /// The first renewal failure. Every later read returns it at once
-    /// instead of asking Okta again.
+    /// The first renewal or API login failure. Every later read returns it
+    /// at once instead of asking again.
     failed: Option<CliError>,
 }
 
@@ -176,10 +180,15 @@ impl<'k> Client<'k> {
         if self.session.api_cookies.is_none() {
             self.open_api_session()?;
         }
-        let a = self.send(&url, accept, max)?;
+        let mut a = self.send(&url, accept, max)?;
         if matches!(a.status, 401 | 403) && !self.api_opened {
             self.open_api_session()?;
-            return self.send(&url, accept, max);
+            a = self.send(&url, accept, max)?;
+        }
+        if (200..300).contains(&a.status) {
+            // The session works, so a later 401 or 403 (it expired, about
+            // hourly) may open a new one.
+            self.api_opened = false;
         }
         Ok(a)
     }
@@ -187,8 +196,27 @@ impl<'k> Client<'k> {
     /// A new API session, the way the web app opens one: the access token
     /// posted to [`site::API_LOGIN_PATH`], whose answer sets the API host's
     /// cookies. A token it refuses is renewed once and posted again. The
-    /// session with its new cookies is kept at once.
+    /// session with its new cookies is kept at once. Every failure carries a
+    /// reason ([`API_LOGIN_FAILED`] when no other fits) and is kept, like a
+    /// renewal's.
     fn open_api_session(&mut self) -> Result<(), CliError> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        let r = self.open_api_session_once().map_err(|e| {
+            if e.reason().is_some() {
+                e
+            } else {
+                e.because(API_LOGIN_FAILED)
+            }
+        });
+        if let Err(e) = &r {
+            self.failed = Some(e.clone());
+        }
+        r
+    }
+
+    fn open_api_session_once(&mut self) -> Result<(), CliError> {
         self.api_opened = true;
         let url = self.url(site::API_LOGIN_PATH)?;
         let mut answer = self.post_login(&url)?;

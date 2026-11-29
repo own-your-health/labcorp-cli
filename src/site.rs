@@ -52,9 +52,10 @@ pub const SCOPES: &str = "openid profile email";
 /// record.
 pub const SESSION_CHECK_PATH: &str = "/protected/patients/current";
 /// Where the web app opens its API session: a `POST` with the access token
-/// as a bearer and no body, answered with the API host's session cookie
-/// (`patientPortalSessionId`). Every other read is judged by that cookie: a
-/// bearer alone is answered 403.
+/// as a bearer and no body. Its answer sets the cookie every other read is
+/// judged by, `__Secure-PatientPortalToken-prod` (domain `cws.labcorp.com`,
+/// path `/protected`), with `patientPortalSessionId` and `JSESSIONID` on the
+/// API host. A bearer alone is answered 403.
 pub const API_LOGIN_PATH: &str = "/protected/patients/current/login";
 
 /// The expression the capture evaluates in the web app's pages: the access
@@ -282,6 +283,74 @@ fn client(user_agent: Option<&str>) -> Result<reqwest::blocking::Client, CliErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-request server: answers `status` with `body` as JSON, and
+    /// hands back the request's headers, lowercased.
+    fn one_answer(status: u16, body: &'static str) -> (String, std::sync::mpsc::Receiver<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}{SESSION_CHECK_PATH}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                headers.push(line.trim().to_ascii_lowercase());
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tx.send(headers).unwrap();
+        });
+        (url, rx)
+    }
+
+    /// The API refuses a read without its session cookie or the web app's
+    /// origin (docs/api.md, "The API session"), so the check sends both.
+    #[test]
+    fn the_session_check_sends_the_api_cookies_and_the_web_apps_origin() {
+        let (url, rx) = one_answer(200, r#"{"id":"dummy"}"#);
+        let said = confirm_at(
+            &url,
+            &Secret::new("dummy-token".to_string()),
+            &Secret::new("sign_in=dummy-one; api=dummy-api".to_string()),
+            Some("dummy agent"),
+        );
+        assert!(matches!(said, Confirm::Ready));
+        let headers = rx.recv().unwrap();
+        assert!(
+            headers.contains(&"cookie: sign_in=dummy-one; api=dummy-api".to_string()),
+            "{headers:?}"
+        );
+        assert!(
+            headers.contains(&"origin: https://patient.labcorp.com".to_string()),
+            "{headers:?}"
+        );
+        assert!(
+            headers.contains(&"authorization: bearer dummy-token".to_string()),
+            "{headers:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_session_check_is_not_yet() {
+        let (url, _rx) = one_answer(403, r#"{"message": "Unauthorized access", "error": ""}"#);
+        let said = confirm_at(
+            &url,
+            &Secret::new("dummy-token".to_string()),
+            &Secret::new("a=b".to_string()),
+            None,
+        );
+        assert!(matches!(said, Confirm::NotYet(_)), "{said:?}");
+    }
 
     #[test]
     fn the_token_storage_reads_into_a_token_and_its_expiry() {

@@ -33,6 +33,11 @@ const OKTA_ENDED: &str = "idx=dummy-okta-ended; DT=dummy-device";
 /// one whose session has ended.
 const API_LIVE: &str = "patientPortalSessionId=dummy-api-live";
 const API_OPENED: &str = "patientPortalSessionId=dummy-api-opened";
+/// The cookie the server's `n`th API sign-in sets after a test ended the
+/// first ones (`Server::end_api_sessions`).
+fn api_opened_nth(n: usize) -> String {
+    format!("{API_OPENED}-{n}")
+}
 const API_ENDED: &str = "patientPortalSessionId=dummy-api-ended";
 /// A PDF as `verify_pdf` sees one; never a tracked file.
 const PDF: &[u8] = b"%PDF-1.4\n% SYNTHETIC TEST DATA - NOT A REAL REPORT\n%%EOF\n";
@@ -71,6 +76,9 @@ struct Plan {
     item_status: Option<&'static str>,
     /// The bytes every report PDF answers.
     pdf: &'static [u8],
+    /// When set, the API sign-in hands out numbered cookies and the API
+    /// accepts only those numbered at least this: the earlier ones ended.
+    api_sessions_from: Option<usize>,
 }
 
 struct Server {
@@ -89,6 +97,7 @@ impl Server {
             account: "account.json",
             item_status: None,
             pdf: PDF,
+            api_sessions_from: None,
         }));
         let (s, f) = (seen.clone(), plan.clone());
         std::thread::spawn(move || {
@@ -123,6 +132,12 @@ impl Server {
             path: None,
             exact: false,
         });
+    }
+
+    /// End every API session the server's sign-in handed out before its
+    /// `n`th.
+    fn end_api_sessions(&self, n: usize) {
+        self.plan.lock().unwrap().api_sessions_from = Some(n);
     }
 
     fn fail_path(&self, path: &str, status: u16, exact: bool) {
@@ -275,12 +290,16 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, plan: &Mutex<Plan>) {
             json(&mut stream, 405, "{}");
             return;
         }
+        let opened = match plan.api_sessions_from {
+            Some(_) => api_opened_nth(seen.lock().unwrap().iter().filter(|s| s.target == path).count()),
+            None => API_OPENED.to_string(),
+        };
         respond(
             &mut stream,
             200,
             &[
                 ("Content-Type", "application/json".into()),
-                ("Set-Cookie", format!("{API_OPENED}; Path=/; Secure; HttpOnly")),
+                ("Set-Cookie", format!("{opened}; Path=/; Secure; HttpOnly")),
             ],
             b"{}",
         );
@@ -292,7 +311,14 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<Seen>>, plan: &Mutex<Plan>) {
     }
     let cookie = headers.get("cookie").cloned().unwrap_or_default();
     let origin = headers.get("origin").map(String::as_str) == Some("https://patient.labcorp.com");
-    if !origin || !cookie.split("; ").any(|c| c == API_LIVE || c == API_OPENED) {
+    let live = |c: &str| match plan.api_sessions_from {
+        Some(from) => c
+            .strip_prefix(&format!("{API_OPENED}-"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|n| n >= from),
+        None => c == API_LIVE || c == API_OPENED,
+    };
+    if !origin || !cookie.split("; ").any(live) {
         json(&mut stream, 403, r#"{"message": "Unauthorized access", "error": ""}"#);
         return;
     }
@@ -1135,4 +1161,47 @@ fn a_config_that_cannot_keep_the_people_does_not_stop_a_read() {
         r#"{"profiles":{"home":{"members":{"x":5}}}}"#
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An API session that ends during a run (about hourly) is opened again
+/// each time, as long as a read passed since the last opening.
+#[test]
+fn an_api_session_is_opened_again_each_time_it_ends() {
+    let server = Server::start();
+    server.end_api_sessions(1);
+    let kept = Kept::default();
+    let mut s = session(LIVE, FAR, Some(OKTA_LIVE));
+    s.api_cookies = None;
+    let mut client = Client::new(&profile(), s, &kept, server.endpoints()).unwrap();
+    client.get_json("/protected/patients/current").unwrap();
+    server.end_api_sessions(2);
+    client.get_json("/protected/patients/current").unwrap();
+    server.end_api_sessions(3);
+    client.get_json("/protected/patients/current").unwrap();
+    let logins = server.seen().iter().filter(|s| s.method == "POST").count();
+    assert_eq!(logins, 3);
+    assert_eq!(
+        kept.0.lock().unwrap().last().unwrap().3.as_deref(),
+        Some(api_opened_nth(3).as_str())
+    );
+}
+
+/// An API login that fails is kept: later reads return it without asking
+/// again, and it ends an export's run.
+#[test]
+fn a_failed_api_login_is_asked_once_and_ends_the_run() {
+    let server = Server::start();
+    server.fail_path("/protected/patients/current/login", 500, true);
+    let kept = Kept::default();
+    let mut s = session(LIVE, FAR, Some(OKTA_LIVE));
+    s.api_cookies = None;
+    let mut client = Client::new(&profile(), s, &kept, server.endpoints()).unwrap();
+    let first = client.get_json("/protected/patients/current").err().unwrap();
+    let second = client.get_json("/protected/patients/current").err().unwrap();
+    assert_eq!(first.exit_code(), 5);
+    assert_eq!(first.reason(), Some(labcorp::client::API_LOGIN_FAILED));
+    assert_eq!(second.to_string(), first.to_string());
+    assert!(commands::ends_run(&first));
+    assert_eq!(server.seen().len(), 1, "one login, no read");
+    assert!(kept.0.lock().unwrap().is_empty());
 }
