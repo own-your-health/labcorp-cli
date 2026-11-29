@@ -35,7 +35,8 @@ const EXIT_NOT_FOUND: i32 = 4;
 
 /// Whether a failed read stops a run of reads (an export, `download --all`)
 /// instead of skipping its one result: the session was refused, its
-/// renewal failed, Labcorp asked to wait, or it did not answer. Each would
+/// renewal or API login failed, Labcorp asked to wait, or it did not
+/// answer. Each would
 /// fail every later read too. A 403 (`Forbidden`) is about one result and
 /// is skipped.
 pub fn ends_run(e: &CliError) -> bool {
