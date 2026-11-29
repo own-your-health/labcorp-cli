@@ -100,8 +100,10 @@ A decimal keeps its written spelling: `1.50` is written `1.50`.
 | A report PDF the API refused, did not serve or failed | `forbidden`, `no_file`, `upstream` |
 
 A failure that every later read would meet too ends the stream incomplete,
-its error in the trailer: a refused session (a 401 after renewal, or Okta's
-session ended; exit 3), a renewal that failed (exit 5), a request to wait (a
+its error in the trailer: a refused session (a read still answered 401
+after a new API session, the API login refusing the token after renewal,
+or Okta's session ended; exit 3), a renewal or API
+login that failed (exit 5), a request to wait (a
 429 or `Retry-After`; exit 5) or no answer at all (exit 5). The next export starts again from the oldest
 result; the ids make it merge with what was filed.
 

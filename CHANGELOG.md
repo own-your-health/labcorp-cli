@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.2
+
+This release and later ones are licensed AGPL-3.0-only; v0.2.1 and earlier
+were MIT OR Apache-2.0.
+
+- Sign-in works against the live site. The portal API judges a read by its
+  own session cookie, which the web app gets by posting its access token to
+  `/protected/patients/current/login`, and refuses a read without
+  `Origin: https://patient.labcorp.com`. `auth login --browser` now checks
+  the session with the API host's cookies and that origin. Before, the check
+  sent the bearer alone, was answered 403 and never finished.
+- Reads open an API session the same way when none is stored, and once
+  more after a 401 or 403, renewing the access token first if the login
+  refuses it. A session stored by an earlier version keeps working.
+- The API host's cookie header carries each name once.
+
 ## v0.2.1
 
 The repository moved to `own-your-health/labcorp-cli`, and medical-common to

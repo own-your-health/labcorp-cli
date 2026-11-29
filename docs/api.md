@@ -103,25 +103,43 @@ its settings from `https://patient.labcorp.com/assets/environment.json`
   with `prompt=none` from a hidden frame (`getWithoutPrompt`).
 - After the tokens arrive, the app calls
   `POST /protected/patients/current/login` on the API with the access token
-  as a bearer.
+  as a bearer and no body. Its answer sets the API's own sign-in: see "The
+  API session" below.
 
 ### The session, as labcorp keeps it
 
-From the web app's code (`main.<hash>.js`, 2026-11-19); the parts marked
-"to confirm" wait on the first signed-in capture.
+From the web app's code (`main.<hash>.js`, 2026-11-19), confirmed on the live site.
 
 - The Okta client is built with `tokenManager: {autoRenew: false,
-  autoRemove: false, syncStorage: false}`. Its default storage is
-  `localStorage`, key `okta-token-storage` (to confirm), holding
+  autoRemove: false, syncStorage: false}`. It keeps its tokens in
+  `localStorage`, key `okta-token-storage`, holding
   `accessToken.accessToken` and `accessToken.expiresAt` (Unix seconds).
   `site::TOKEN_EXPRESSION` reads those two once the app holds them.
 - The capture also reads the whole `labcorp.com` cookie jar and keeps two
   `Cookie` headers: the cookies `login-patient.labcorp.com` would be sent
-  (Okta's session, `idx` and the device cookie `DT`) and those the API host
-  would be sent (`site::cookie_header_for`). Whether the API needs any
-  cookie beside the bearer is to confirm.
-- The session check is `GET /protected/patients/current` with the bearer:
-  a JSON object is a signed-in account (`site::judge`).
+  (Okta's session, `idx`, and `JSESSIONID`) and those the API host would be
+  sent, at any path, each name once (`site::cookie_header_for`).
+- The session check is `GET /protected/patients/current` with the API
+  host's cookies and `Origin: https://patient.labcorp.com`: a JSON object
+  is a signed-in account (`site::judge`).
+
+### The API session
+
+- The API does not accept the bearer on reads. It judges a read by the
+  cookie `__Secure-PatientPortalToken-prod` (a JWT, `HttpOnly`, domain
+  `cws.labcorp.com`, path `/protected`, also set for `/appointments/me`),
+  which `POST /protected/patients/current/login` sets. That answer also sets
+  `patientPortalSessionId` and `JSESSIONID` on the API host.
+- A read without that cookie, or without `Origin: https://patient.labcorp.com`,
+  answers 403 with `{"message": "Unauthorized access", "error": ""}`. The
+  bearer, `Referer`, the `sec-*` headers and the app's own `X-Client-Type`,
+  `X-Browser-Type` and `X-Referrer` headers make no difference.
+- The token cookie lasted about an hour, like the access token.
+- `client::Client` sends the bearer and the API host's cookies on every
+  read. With no API cookies stored, and once after a read answered 401 or
+  403, it posts the access token to the login path as the app does and keeps
+  the cookies the answer set. A login refused with 401 or 403 renews the
+  access token from Okta first, once.
 - Renewal (`client::Client::renew`): `GET {issuer}/v1/authorize` with
   `prompt=none`, `response_mode=query`, the web app's client id and
   redirect, a fresh PKCE pair, `state` and `nonce`, carrying the Okta
@@ -133,7 +151,8 @@ From the web app's code (`main.<hash>.js`, 2026-11-19); the parts marked
 ### Reads
 
 The portal API paths the web app calls, from its code. Their answers are
-not yet mapped; `labcorp` sends only `GET`.
+not yet mapped; `labcorp` sends `GET`, and `POST` to the API login path
+alone.
 
 | Path | What |
 |---|---|
@@ -183,8 +202,11 @@ From the web app's models:
 ## Traps
 
 - `DELETE /protected/patients/current` deletes the account: the web app's
-  profile page sends it. `labcorp` sends `GET` only, and `labcorp api`
-  refuses every other method before anything is sent.
+  profile page sends it. `labcorp` reads with `GET` only (its one `POST` is
+  the API login), and `labcorp api` refuses every other method before
+  anything is sent.
+- A bearer alone is answered 403, which reads as "the account may not read
+  this". It is the API session that is missing: see "The API session".
 - `dateOfService` ends in a `Z` that is not UTC: the web app strips it and
   shows the lab's local time. `labcorp` keeps the day alone.
 - An abnormal flag of `T` means "Test Not Performed" and `Q` "Quantity Not

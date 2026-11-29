@@ -1,7 +1,7 @@
 [package]
 name = "labcorp-cli"
 description = "Unofficial read-only CLI for Labcorp lab results and report PDFs from Labcorp Patient (health-records/v1)."
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-only"

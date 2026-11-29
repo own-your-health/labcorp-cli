@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::app::Ctx;
 use crate::cli::*;
-use crate::client::{Client, Endpoints, RATE_LIMITED, RENEWAL_FAILED, UNREACHABLE};
+use crate::client::{Client, Endpoints, API_LOGIN_FAILED, RATE_LIMITED, RENEWAL_FAILED, UNREACHABLE};
 use crate::fhir;
 use crate::portal::{self, Detail, Header, Kind, Person};
 use crate::session::SessionStore;
@@ -35,14 +35,15 @@ const EXIT_NOT_FOUND: i32 = 4;
 
 /// Whether a failed read stops a run of reads (an export, `download --all`)
 /// instead of skipping its one result: the session was refused, its
-/// renewal failed, Labcorp asked to wait, or it did not answer. Each would
+/// renewal or API login failed, Labcorp asked to wait, or it did not
+/// answer. Each would
 /// fail every later read too. A 403 (`Forbidden`) is about one result and
 /// is skipped.
 pub fn ends_run(e: &CliError) -> bool {
     matches!(
         e.reason(),
         Some(Reason::CredentialRefused | Reason::NoCredential | Reason::ClientBlocked)
-    ) || [RATE_LIMITED, UNREACHABLE, RENEWAL_FAILED]
+    ) || [RATE_LIMITED, UNREACHABLE, RENEWAL_FAILED, API_LOGIN_FAILED]
         .iter()
         .any(|r| e.reason() == Some(*r))
 }
