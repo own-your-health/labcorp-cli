@@ -341,18 +341,27 @@ fn run_logout(
             Ok(()) => CliError::Other("the session was not deleted".into()),
         });
     };
-    let browser_profile_removed = forget_profile
-        .map(|forget| forget().map_err(CliError::from))
-        .transpose()
-        .map_err(|e| {
-            e.with_remedy(format!(
-                "{}; the browser profile is all that is left: {again}",
-                session_said(session_removed)
-            ))
-        })?;
-    settled.map_err(|e| match e.remedy() {
-        None => e.with_remedy(format!("{}; {again}", profile_said(browser_profile_removed))),
-        Some(_) => e,
+    let browser = forget_profile.map(|forget| forget()).transpose();
+    if let Err(e) = settled {
+        // The lock's error first: a renewal in flight can store the session
+        // again, so the browser profile is not all that is left.
+        let said = match browser {
+            Ok(removed) => profile_said(removed),
+            Err(b) => {
+                eprintln!("warning: {b}");
+                "the browser profile was left in place".into()
+            }
+        };
+        return Err(match e.remedy() {
+            None => e.with_remedy(format!("{said}; {again}")),
+            Some(_) => e,
+        });
+    }
+    let browser_profile_removed = browser.map_err(|e| {
+        CliError::from(e).with_remedy(format!(
+            "{}; the browser profile is all that is left: {again}",
+            session_said(session_removed)
+        ))
     })?;
     Ok(LoggedOut {
         session_removed,
@@ -821,6 +830,13 @@ mod tests {
         let remedy = e.remedy().unwrap();
         assert!(remedy.contains("the browser profile was removed"), "{remedy}");
         assert!(remedy.contains(&format!("{BIN} auth logout --profile")), "{remedy}");
+
+        // A Chrome open on the browser profile as well does not replace it.
+        let in_use = || Err(BrowserError::ProfileInUse("a Chrome has it".into()));
+        let e = held(&|| run_logout(&lock, || Ok(true), Some(in_use), &home())).unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        let remedy = e.remedy().unwrap();
+        assert!(remedy.contains("the browser profile was left in place"), "{remedy}");
 
         let stays = || Err(CliError::Other("deleting the entry: no".into()));
         let e = run_logout(&lock, stays, Some(browser), &home()).unwrap_err();
