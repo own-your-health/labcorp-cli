@@ -2,17 +2,19 @@
 //! `config`, `info`, `completions`, `self-update`. The commands that read
 //! Labcorp Patient are in [`crate::commands`].
 
-use clap::{CommandFactory, FromArgMatches};
-use pk_cli_config::profile::{ProfileName, Profiles};
+use clap::{CommandFactory, Parser};
+use pk_cli_config::profile::command::{run_without_adopt, update_in, Change, DropEntry, ProfileHost};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
+use pk_cli_config::profile::{Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{output, CliError};
 use pk_cli_selfupdate::Updater;
+use pk_med_records::{refuse_profile, require_profile, EarlierSignIns};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::cli::*;
-use crate::source;
 
 const REPO: &str = "own-your-health/labcorp-cli";
 /// `info`'s profiles: health-records/v1 and documents/v1.
@@ -50,7 +52,20 @@ impl Ctx<'_> {
     }
 
     pub fn profiles(&self) -> Result<Profiles, CliError> {
-        Ok(self.store.load::<Config>()?.profiles)
+        configured(&self.store)
+    }
+
+    /// The profile a login command reads as: `--profile`, which must be given
+    /// and configured. There is no default. labcorp has had profiles from its
+    /// first sign-in.
+    fn profile(&self) -> Result<StoredProfile, CliError> {
+        let given = self.cli.profile.profile.as_deref();
+        require_profile(given, &self.profiles()?, BIN, EarlierSignIns::Never)
+    }
+
+    /// For a command that uses no one profile's sign-in: `--profile` is exit 2.
+    fn no_profile(&self, command: &str) -> Result<(), CliError> {
+        refuse_profile(self.cli.profile.profile.as_deref(), BIN, command)
     }
 }
 
@@ -64,9 +79,7 @@ pub fn main() {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let matches = Cli::command().get_matches();
-    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    cli.profile_flag = source::given_on_line(&matches);
+    let cli = Cli::parse();
     if let Err(e) = run(&cli) {
         std::process::exit(output::fail(&e, cli.common.json));
     }
@@ -79,40 +92,46 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
     };
     match &cli.command {
         Command::Auth(AuthCmd::Reset { force }) => {
-            source::no_profile(cli, "auth reset")?;
-            crate::auth::reset(*force, cli.common.interactive(), cli.common.json, cli.common.quiet)
+            ctx.no_profile("auth reset")?;
+            crate::auth::reset(
+                *force,
+                cli.common.interactive(),
+                cli.common.json,
+                cli.common.quiet,
+                || ctx.profiles(),
+            )
         }
         Command::Auth(cmd) => {
-            let profile = source::login_profile(cli, &ctx.profiles()?)?;
+            let profile = ctx.profile()?;
             match cmd {
-                AuthCmd::Login(args) => crate::auth::login(args, &profile, ctx.json(), ctx.quiet()),
+                AuthCmd::Login(args) => crate::auth::login(args, &profile, ctx.json(), ctx.quiet(), || ctx.profiles()),
                 AuthCmd::Status => crate::auth::status(&profile, ctx.json(), ctx.quiet()),
                 AuthCmd::Logout => crate::auth::logout(&profile, ctx.json(), ctx.quiet()),
                 AuthCmd::Reset { .. } => unreachable!("handled above"),
             }
         }
         Command::Profiles(cmd) => {
-            source::no_profile(cli, "profiles")?;
-            profiles_cmd(&ctx, cmd)
+            ctx.no_profile("profiles")?;
+            run_without_adopt(cmd, &Host(&ctx.store), &cli.common)
         }
         Command::Config(cmd) => {
-            source::no_profile(cli, "config")?;
+            ctx.no_profile("config")?;
             config(&ctx, cmd)
         }
         Command::Patients(PatientsCmd::Label(args)) => {
             // The profile's settings alone: no vault, no request.
-            let profile = source::login_profile(cli, &ctx.profiles()?)?;
+            let profile = ctx.profile()?;
             crate::labels::run(&ctx.store, &profile, args, ctx.json(), ctx.quiet())
         }
         Command::Patients(_) | Command::Records(_) | Command::Results(_) | Command::Documents(_) | Command::Api(_) => {
             // The command's own arguments first, so a bad one reaches neither
             // the vault nor the site.
             crate::commands::check_args(cli)?;
-            let profile = source::login_profile(cli, &ctx.profiles()?)?;
+            let profile = ctx.profile()?;
             crate::commands::run(&ctx, &profile)
         }
         Command::SelfUpdate(args) => {
-            source::no_profile(cli, "self-update")?;
+            ctx.no_profile("self-update")?;
             Updater {
                 repo: REPO.into(),
                 binary: BIN.into(),
@@ -122,12 +141,12 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
             .run(args, cli.common.json, cli.common.quiet)
         }
         Command::Completions { shell } => {
-            source::no_profile(cli, "completions")?;
+            ctx.no_profile("completions")?;
             clap_complete::generate(*shell, &mut Cli::command(), BIN, &mut std::io::stdout());
             Ok(())
         }
         Command::Info => {
-            source::no_profile(cli, "info")?;
+            ctx.no_profile("info")?;
             output::json(&serde_json::to_value(info()).expect("CliInfo serializes"));
             Ok(())
         }
@@ -163,86 +182,41 @@ pub fn info() -> CliInfo {
 
 // -------------------------------------------------------------- profiles
 
-/// `profiles list|add|remove` (cli-common DESIGN.md §2.5): the logins, by
-/// name, in the config. Removing one removes what labcorp keeps for it
-/// first.
-fn profiles_cmd(ctx: &Ctx, cmd: &ProfilesCmd) -> Result<(), CliError> {
-    match cmd {
-        ProfilesCmd::List => {
-            let list = ctx.profiles()?.list();
-            if ctx.json() {
-                output::json(&serde_json::to_value(&list).unwrap_or_default());
-            } else if list.profiles.is_empty() {
-                ctx.note(&format!(
-                    "no profiles: `{BIN} profiles add <NAME>`, one per Labcorp Patient account"
-                ));
-            } else {
-                for p in &list.profiles {
-                    println!("{}", p.name);
-                }
-            }
+/// The profiles in the config as it is now.
+pub(crate) fn configured(store: &ConfigStore) -> Result<Profiles, CliError> {
+    Ok(store.load::<Config>()?.profiles)
+}
+
+/// What labcorp keeps for a profile beside its config entry, which holds
+/// the people it has read: the vault entry and the browser profile, under
+/// its storage name.
+struct Host<'a>(&'a ConfigStore);
+
+impl ProfileHost for Host<'_> {
+    type Help = crate::cli::Help;
+    fn bin(&self) -> &str {
+        BIN
+    }
+    fn load(&self) -> Result<Profiles, CliError> {
+        configured(self.0)
+    }
+    fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+        self.update(&mut |now| {
+            *now = profiles.clone();
             Ok(())
-        }
-        ProfilesCmd::Add { name } => {
-            let name = ProfileName::parse(name)?;
-            let added = {
-                let _lock = crate::labels::lock(&ctx.store)?;
-                let mut cfg: Config = ctx.store.load()?;
-                let added = cfg.profiles.add(name.clone());
-                if added {
-                    ctx.store.save(&cfg)?;
-                }
-                added
-            };
-            output::emit(
-                ctx.json(),
-                "profile-add",
-                json!({ "profile": name.as_str(), "added": added }),
-                |_| {
-                    ctx.note(&if added {
-                        format!("added profile {name}; sign in with `{BIN} auth login --browser --profile {name}`")
-                    } else {
-                        format!("profile {name} is already configured")
-                    })
-                },
-            );
-            Ok(())
-        }
-        ProfilesCmd::Remove { name, force } => {
-            let name = ProfileName::parse(name)?;
-            // Whether it can ask, before the config or the vault is read.
-            pk_cli_core::confirm::require_confirmable(*force, ctx.cli.common.interactive(), "remove a profile")?;
-            if !ctx.profiles()?.contains(&name) {
-                return Err(CliError::NotFound(format!("no profile `{name}`"))
-                    .with_remedy(format!("`{BIN} profiles list` shows the configured ones")));
-            }
-            pk_cli_core::confirm::confirm(
-                *force,
-                &format!("Remove profile {name}, its stored session and its browser profile?"),
-            )?;
-            let done = crate::auth::forget_login(&name)?;
-            {
-                let _lock = crate::labels::lock(&ctx.store)?;
-                let mut cfg: Config = ctx.store.load()?;
-                cfg.profiles.remove(&name);
-                ctx.store.save(&cfg)?;
-            }
-            let mut v = json!({ "profile": name.as_str(), "session_removed": done.session_removed });
-            if let Some(removed) = done.browser_profile_removed {
-                v["browser_profile_removed"] = removed.into();
-            }
-            output::emit(ctx.json(), "profile-remove", v, |_| {
-                ctx.note(&format!(
-                    "removed profile {name}: {}",
-                    if done.session_removed {
-                        "its session was removed"
-                    } else {
-                        "no session was stored"
-                    }
-                ))
-            });
-            Ok(())
-        }
+        })
+    }
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(self.0, |cfg: &mut Config| &mut cfg.profiles, change)
+    }
+    fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
+        crate::auth::remove_login(gone, drop_entry)
+    }
+    fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        crate::auth::leftovers(args, found)
+    }
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        crate::auth::remove_leftover(left)
     }
 }
 

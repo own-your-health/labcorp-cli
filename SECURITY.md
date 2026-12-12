@@ -20,7 +20,7 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   sent.
 - Stores one credential per profile, its session: the access token and its
   expiry, the sign-in and API cookies, the browser's user agent and the
-  capture time, as the vault entry `<profile>/session`. The vault
+  capture time, as the vault entry `<storage name>/session`. The vault
   (`pk_cli_auth::vault`) is encrypted owner-only files under
   `~/.config/labcorp/vault/`, with one key in the keychain (service
   `piekstra.labcorp`, account `vault-key`). A session never goes on a command
@@ -28,13 +28,29 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   an answer's body.
 - Keeps one Chrome profile per labcorp profile for `auth login --browser`,
   so Labcorp remembers the device:
-  `~/Library/Application Support/piekstra.labcorp/browser-profile-<profile>`
+  `~/Library/Application Support/piekstra.labcorp/browser-profile-<storage name>`
   (under `$XDG_DATA_HOME` on Linux), owner-only. Its site storage, where the
   web app keeps its tokens, is cleared on each launch; the cookies stay,
   encrypted by Chrome. `--fresh-profile` signs in without it.
-- `auth logout --profile <NAME>` and `profiles remove <NAME>` remove that
-  profile's session, then its Chrome profile. `auth reset` removes every
-  session and the vault key.
+- `auth logout --profile <NAME>` removes the profile's session, then its
+  Chrome profile. With Chrome open on it the session is gone and the Chrome
+  profile stays, and the command says so. With the keychain out of reach both
+  stay.
+- `profiles remove <NAME>` removes the Chrome profile first, then the session,
+  then the profile with its people and labels from the config. With Chrome
+  open on it, it refuses and removes nothing. With the keychain out of reach
+  the Chrome profile is gone and the session stays (exit 5); run it again to
+  finish.
+- Neither needs the vault's key. With the key lost, `profiles leftovers`
+  stops with an error, and `auth reset` is the way out: it removes every
+  session and the key, for every `--config`, since all of them share the
+  vault.
+- None of these tells Labcorp. A removed session's token lapses when it
+  expires, and its sign-in session when Labcorp ends it.
+- Every command that uses a sign-in must name its profile with `--profile`. No
+  variable, setting or default stands in for it. A command stays with the
+  sign-in it started with: it never goes on with a later one, which can be
+  another person's account, and never writes its own over that.
 - The config file (`0600`) holds the profile names and, per profile, the
   patient ids and labels of the people a read has listed: no Labcorp id,
   no name, no secret. A patient id is a digest of Labcorp's id and is

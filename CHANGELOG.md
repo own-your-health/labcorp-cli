@@ -1,5 +1,60 @@
 # Changelog
 
+## v0.3.0
+
+- **Breaking: `LABCORP_PROFILE` is no longer read.** Every command that uses a
+  sign-in names its profile with `--profile <NAME>`; without it the command is
+  exit 2, listing the configured profiles, before the Keychain is read or a
+  request made.
+- **Breaking: `profiles add` and `profiles remove` print `profile-change/v1`**
+  (`action`, `name`). `profile-add/v1` and `profile-remove/v1`, with their
+  `profile`, `added`, `session_removed` and `browser_profile_removed`, are
+  gone.
+  - Adding a configured profile is exit 2 (it was 0). A setup step that may
+    run twice checks `profiles list --json` first, and adds only a name that is
+    not in it.
+  - Removing an unknown one is exit 2 with `--force` or at a terminal (it was
+    4). From a script without `--force` it is exit 6, as before.
+- `profiles rename <FROM> <TO>`: the profile stays signed in and keeps its
+  people, labels and browser profile. Nothing but the config changes.
+- `profiles leftovers` lists the sessions and browser profiles that no profile
+  in the config has; `--remove <STORAGE_NAME>` deletes one after asking.
+  Another `--config` of yours may still use a listed one.
+- A profile added from now on keeps its session and browser profile under a
+  storage name of its own (`storage_name` in the config). So a profile removed
+  and added again, or a config made anew, starts signed out.
+- Fixed: a command that renewed its token wrote its session over an `auth
+  login` that had finished meanwhile, so the next command read the earlier
+  account. A command now stays with the sign-in it started with and leaves a
+  later one as it is.
+- Two runs that find the same expired token renew it once; the second uses
+  what the first stored. A run stores nothing for a profile that was removed
+  meanwhile, and `auth login` neither.
+- `profiles remove` deletes the browser profile first, and with Chrome open on
+  it changes nothing. `auth logout` leaves the browser profile when the session
+  could not be deleted, and removes it when only the refresh lock was not had.
+- A keychain that denies the read, does not answer or is out of reach stops a
+  sign-in and the removal of a leftover with nothing changed. `auth logout` and
+  `profiles remove` read no key. With the keychain out of reach `auth logout`
+  leaves both the session and the browser profile; `profiles remove` deletes
+  the browser profile before it stops (exit 5), and running it again finishes.
+- `auth login` reads the key before the window opens, whoever's sessions the
+  vault has. With nothing stored for any profile it reads the key only to store
+  the session.
+- `auth reset` says that it covers every `--config`, since they share the
+  vault, and that Labcorp is not told.
+- cli-common v0.55.0 and medical-common v0.6.16 (were v0.33.5 and v0.6.10).
+
+Upgrading: nothing to do for sign-ins. The profiles you have keep their names,
+sessions, browser profiles and labels. As after any upgrade, macOS may ask once
+for the Keychain item.
+
+Going back to v0.2.2 works as long as no profile was added or renamed since the
+upgrade. After that v0.2.2 refuses the config (exit 1, "was written by a newer
+version") and changes nothing. Before you install it, remove each profile added
+since and rename each renamed one back, with this release; or put back a copy
+of the config made before the first such change.
+
 ## v0.2.2
 
 This release and later ones are licensed AGPL-3.0-only; v0.2.1 and earlier

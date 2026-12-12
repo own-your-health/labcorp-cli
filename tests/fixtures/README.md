@@ -46,3 +46,8 @@ tracked file.
 | `site/headers-all.json` | `GET /protected/patients/current/linkedAccounts/results/headers/all` |
 | `site/account-alone.json` | `GET /protected/patients/current` for an account with no dependents |
 | `site/result-<id>.json` | `GET /protected/patients/current{scope}/results/<id>` |
+
+`written-by-v0.2.2.json` is a config, a vault (its files in base64) and the
+vault's key written by labcorp v0.2.2's own code with dummy values: two
+profiles, each with a session, and one of them with two people, one labelled.
+The key was made for this file.

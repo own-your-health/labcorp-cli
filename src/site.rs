@@ -14,7 +14,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use pk_cli_browser::{BrowserError, Capture, Captured, Confirm, HostRule, JarCookie, Launch};
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::StoredProfile;
 use pk_cli_core::CliError;
 use pk_cli_secrets::Secret;
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE};
@@ -92,13 +92,18 @@ pub fn capture(verify: bool) -> Result<Capture, BrowserError> {
 
 /// The sign-in: a Chrome window in the profile's own browser profile (or a
 /// scratch one), the capture, and the session made of what it read.
-pub fn browser_session(profile: &ProfileName, scratch: bool, verify: bool, quiet: bool) -> Result<Session, CliError> {
+pub fn browser_session(
+    signed_in: &StoredProfile,
+    scratch: bool,
+    verify: bool,
+    quiet: bool,
+) -> Result<Session, CliError> {
     let launch = Launch::new(BIN)
         .url(START_URL)
-        .profile_name(profile.as_str())
+        .profile_name(signed_in.storage())
         .fresh_profile(scratch)
         .clear_site_storage(true)
-        .login_hint(format!("{BIN} auth login --browser --profile {profile}"))
+        .login_hint(format!("{BIN} auth login --browser --profile {}", signed_in.name()))
         .quiet(quiet);
     let captured = pk_cli_browser::capture(launch, &capture(verify)?, pk_cli_browser::DEFAULT_TIMEOUT)?;
     session_from(&captured)
