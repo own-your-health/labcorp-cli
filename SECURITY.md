@@ -38,7 +38,9 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   stay.
 - `profiles remove <NAME>` removes the Chrome profile first, then the session,
   then the profile with its people and labels from the config. With Chrome
-  open on it, it refuses and removes nothing.
+  open on it, it refuses and removes nothing. With the keychain out of reach
+  the Chrome profile is gone and the session stays (exit 5); run it again to
+  finish.
 - Neither needs the vault's key. With the key lost, `profiles leftovers`
   stops with an error, and `auth reset` is the way out: it removes every
   session and the key, for every `--config`, since all of them share the

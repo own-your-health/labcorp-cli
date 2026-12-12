@@ -1237,14 +1237,77 @@ fn a_session_another_run_renewed_is_used() {
         store.put(&who, &stale).unwrap();
         let stored = Stored::new(&store, &who, &profiles);
         let run = || Client::new(who.name(), store.load(&who).unwrap(), &stored, server.endpoints()).unwrap();
-        let asked = || server.paths().iter().filter(|p| p.contains("/v1/token")).count();
-        let (before, mut first, mut second) = (asked(), run(), run());
+        // Renewals at Okta, and logins to the API.
+        let asked = || {
+            let count = |end: &str| server.paths().iter().filter(|p| p.ends_with(end)).count();
+            (count("/v1/token"), count("/protected/patients/current/login"))
+        };
+        let (mut first, mut second) = (run(), run());
         first.get_json("/protected/patients/current").unwrap();
+        let after_first = asked();
         second.get_json("/protected/patients/current").unwrap();
-        assert_eq!(asked(), before + 1);
+        assert_eq!(asked(), after_first, "the second run asked for something");
         assert_eq!(store.load(&who).unwrap().access_token.expose(), RENEWED);
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An API session that another run opened, and that has ended too: it is tried,
+/// and then the run opens its own.
+#[test]
+fn a_session_another_run_opened_can_have_ended() {
+    let server = Server::start();
+    let (dir, store) = vault("ended");
+    let (who, profiles) = (home(), || Ok(serde_json::from_str(r#"{"home":{}}"#).unwrap()));
+    let with = |cookie: &str| {
+        let mut s = session(LIVE, FAR, Some(OKTA_LIVE));
+        s.api_cookies = Some(Secret::new(cookie.to_string()));
+        s
+    };
+    let stored = Stored::new(&store, &who, &profiles);
+    let mut client = Client::new(who.name(), with(API_ENDED), &stored, server.endpoints()).unwrap();
+    store
+        .put(&who, &with("patientPortalSessionId=dummy-api-ended-too"))
+        .unwrap();
+    client.get_json("/protected/patients/current").unwrap();
+    let sent: Vec<_> = server
+        .seen()
+        .iter()
+        .map(|s| (s.method.clone(), s.headers.get("cookie").cloned()))
+        .collect();
+    let get = |cookie: &str| ("GET".to_string(), Some(cookie.to_string()));
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[0], get(API_ENDED));
+    assert_eq!(sent[1], get("patientPortalSessionId=dummy-api-ended-too"));
+    assert_eq!(sent[2].0, "POST");
+    assert_eq!(sent[3], get(API_OPENED));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The lock is given up between the API login, the renewal and the login again:
+/// together they can take longer than another run waits.
+#[test]
+fn the_lock_is_given_up_between_a_login_and_a_renewal() {
+    /// What was asked while each hold of the lock lasted.
+    struct Holds<'a>(&'a Server, Mutex<Vec<usize>>);
+    impl Keep for Holds<'_> {
+        fn alone(&self, renew: &mut dyn FnMut() -> Result<(), CliError>) -> Result<(), CliError> {
+            let before = self.0.seen().len();
+            let done = renew();
+            self.1.lock().unwrap().push(self.0.seen().len() - before);
+            done
+        }
+        fn keep(&self, _: &Session) -> Result<(), CliError> {
+            Ok(())
+        }
+    }
+    let server = Server::start();
+    let holds = Holds(&server, Mutex::default());
+    let stale = session("dummy-stale-token", FAR, Some(OKTA_LIVE));
+    let mut client = Client::new(&profile(), stale, &holds, server.endpoints()).unwrap();
+    client.get_json("/protected/patients/current").unwrap();
+    // The login, Okta's two requests, the login again.
+    assert_eq!(*holds.1.lock().unwrap(), [1, 2, 1]);
 }
 
 /// The profile is signed in to another account while a run goes on: the run

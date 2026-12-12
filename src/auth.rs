@@ -12,6 +12,7 @@
 //! `auth login --browser` signs in through a fresh one.
 
 use pk_cli_auth::profile::{browser_signin, remove_with_browser};
+use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::KEY_UNUSABLE;
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_browser::BrowserError;
@@ -20,6 +21,7 @@ use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::{output, CliError};
 use serde_json::{json, Value};
+use std::cell::Cell;
 
 use crate::cli::{LoginCmd, BIN};
 use crate::session::{self, Held, Session, SessionStore, KEYCHAIN_SERVICE_ENV};
@@ -61,11 +63,14 @@ fn login_in(
     let verify = !cmd.no_verify;
     // Before Chrome opens, so no sign-in is spent on a session that would not
     // be stored.
-    // Nothing can be stored either with the key lost, until `auth reset`.
+    // The key is read whoever's entry is there: without it nothing can be
+    // stored, for a profile that has no session yet either. Not with an empty
+    // vault, though its keychain item can still be there (`auth logout` leaves
+    // it): then the first read of the key is the one that stores.
+    store.check_key()?;
     let stored = match store.held(signed_in)? {
         Held::Nothing => false,
         Held::Session(_) => true,
-        Held::Lost(e) if e.reason() == Some(KEY_UNUSABLE) => return Err(e),
         Held::Lost(_) => true,
     };
     if stored && !cmd.overwrite {
@@ -208,7 +213,7 @@ pub fn logout(profile: &StoredProfile, json: bool, quiet: bool) -> Result<(), Cl
 fn forget_login(profile: &StoredProfile) -> Result<LoggedOut, CliError> {
     let store = SessionStore::open()?;
     let forget = (!session::hermetic()).then_some(|| pk_cli_browser::forget_named_profile(BIN, profile.storage()));
-    run_logout(|| store.lock.forget(|| store.delete(profile)), forget, profile.name())
+    run_logout(&store.lock, || store.delete(profile), forget, profile.name())
 }
 
 /// `profiles remove`: the browser profile, the session and the config entry,
@@ -251,7 +256,9 @@ fn remove_leftover_from(
     left: &Leftover,
     forget_browser: impl Fn(&StorageName) -> Result<bool, BrowserError>,
 ) -> Result<(), CliError> {
-    store.check_key(left)?;
+    if left.entries > 0 {
+        store.check_key()?;
+    }
     forget_browser(&left.storage_name)?;
     store.remove_leftover(left)
 }
@@ -306,25 +313,47 @@ fn profile_said(removed: Option<bool>) -> String {
     }
 }
 
-/// `auth logout`'s two removals: the session first, then the browser profile
-/// (`None` leaves it alone). A session that could not be deleted stops it, with
-/// the browser profile left too, so the same command can be run again. They are
-/// passed in, so a test never removes the owner's session or profile.
+/// `auth logout`'s two removals: the session first, under `lock`, then the
+/// browser profile (`None` leaves it alone). A session that could not be
+/// deleted stops it, with the browser profile left too. One that was deleted
+/// while another process kept the lock does not: the browser profile goes as
+/// well, and the error then says what to do about a renewal in flight. The
+/// removals are passed in, so a test never removes the owner's session or
+/// profile.
 fn run_logout(
-    delete_session: impl FnOnce() -> Result<bool, CliError>,
+    lock: &RefreshLock,
+    delete_session: impl Fn() -> Result<bool, CliError>,
     forget_profile: Option<impl FnOnce() -> Result<bool, BrowserError>>,
     who: &ProfileName,
 ) -> Result<LoggedOut, CliError> {
-    let session_removed = delete_session()?;
+    let again = format!("run `{BIN} auth logout --profile {who}` again");
+    // Whether there was a session, once a delete has gone through.
+    let deleted = Cell::new(None);
+    let settled = lock.forget(|| {
+        let found = delete_session()?;
+        deleted.set(Some(deleted.get().unwrap_or(false) || found));
+        Ok(())
+    });
+    let Some(session_removed) = deleted.get() else {
+        return Err(match settled {
+            Err(e) if e.remedy().is_none() => e.with_remedy(format!("the browser profile was left in place; {again}")),
+            Err(e) => e,
+            Ok(()) => CliError::Other("the session was not deleted".into()),
+        });
+    };
     let browser_profile_removed = forget_profile
         .map(|forget| forget().map_err(CliError::from))
         .transpose()
         .map_err(|e| {
             e.with_remedy(format!(
-                "{}; the browser profile is all that is left: run `{BIN} auth logout --profile {who}` again",
+                "{}; the browser profile is all that is left: {again}",
                 session_said(session_removed)
             ))
         })?;
+    settled.map_err(|e| match e.remedy() {
+        None => e.with_remedy(format!("{}; {again}", profile_said(browser_profile_removed))),
+        Some(_) => e,
+    })?;
     Ok(LoggedOut {
         session_removed,
         browser_profile_removed,
@@ -407,6 +436,16 @@ mod tests {
         root
     }
 
+    /// A refresh lock of the caller's own: tests run at once, and one that
+    /// finds its lock held deletes twice.
+    fn own_lock() -> RefreshLock {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("labcorp-auth-lock-{}-{n}", std::process::id());
+        RefreshLock::at(std::env::temp_dir().join(name).join("token-refresh.lock"))
+    }
+
     #[test]
     fn auth_status_reports_the_kept_browser_profile() {
         let root = temp_root("status");
@@ -425,6 +464,7 @@ mod tests {
     fn logout_removes_the_session_then_the_kept_profile() {
         let root = temp_root("logout");
         let done = run_logout(
+            &own_lock(),
             || Ok(true),
             Some(|| pk_cli_browser::forget_named_profile_in(&root, BIN, &storage())),
             &home(),
@@ -438,7 +478,13 @@ mod tests {
             }
         );
         assert_eq!(done.to_json()["schema"], "auth-logout/v1");
-        let left = run_logout(|| Ok(false), None::<fn() -> Result<bool, BrowserError>>, &home()).unwrap();
+        let left = run_logout(
+            &own_lock(),
+            || Ok(false),
+            None::<fn() -> Result<bool, BrowserError>>,
+            &home(),
+        )
+        .unwrap();
         assert_eq!(left.browser_profile_removed, None);
         assert!(left.line().contains(KEYCHAIN_SERVICE_ENV));
         std::fs::remove_dir_all(&root).unwrap();
@@ -448,6 +494,7 @@ mod tests {
     fn a_logout_that_fails_halfway_says_what_was_done() {
         let untouched = || -> Result<bool, BrowserError> { panic!("the browser profile was touched") };
         let e = run_logout(
+            &own_lock(),
             || Err(CliError::Keychain("dummy refusal".into())),
             Some(untouched),
             &home(),
@@ -455,7 +502,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.exit_code(), 1);
         let in_use = || Err(BrowserError::ProfileInUse("a Chrome has it".into()));
-        let e = run_logout(|| Ok(true), Some(in_use), &home()).unwrap_err();
+        let e = run_logout(&own_lock(), || Ok(true), Some(in_use), &home()).unwrap_err();
         let remedy = e.remedy().unwrap();
         assert!(remedy.contains("the session was removed"), "{remedy}");
         assert!(remedy.contains("auth logout --profile home"), "{remedy}");
@@ -631,8 +678,9 @@ mod tests {
 
     /// A keychain that denies the read, refuses it, does not answer or is out
     /// of reach has lost nothing: a new sign-in and the removal of a leftover
-    /// stop before the browser is touched, with every file as it was. `auth
-    /// logout` reads no key, and stops only where nothing can be deleted.
+    /// stop before the browser or stdin is touched, with every file as it was,
+    /// also for a profile with no session beside another's. `auth logout` reads
+    /// no key, and stops only where nothing can be deleted.
     #[test]
     fn a_keychain_that_refuses_stops_with_nothing_changed() {
         use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
@@ -665,8 +713,18 @@ mod tests {
         let open = |keys: Arc<dyn KeyStore>| {
             SessionStore::with_vault(Vault::new(keys, dir.join("vault")).bound_key_reads(WAIT))
         };
-        let profiles: Profiles = serde_json::from_str(r#"{"adult1":{}}"#).unwrap();
-        let held = profiles.stored(&ProfileName::parse("adult1").unwrap()).unwrap();
+        let profiles: Profiles = serde_json::from_str(r#"{"adult1":{},"adult3":{}}"#).unwrap();
+        let stored = |name: &str| profiles.stored(&ProfileName::parse(name).unwrap()).unwrap();
+        let (held, new) = (stored("adult1"), stored("adult3"));
+        let cmd = LoginCmd {
+            browser: Default::default(),
+            overwrite: true,
+            no_verify: true,
+        };
+        let sign_in = |store: &SessionStore, who: &StoredProfile| {
+            let capture = |_| panic!("the browser was opened");
+            login_in(store, &cmd, who, false, true, || Ok(profiles.clone()), capture)
+        };
         for entry in ["adult1/session", "adult2/session"] {
             let vault = Vault::new(keys.clone(), dir.join("vault"));
             vault.put(entry, &Secret::new("{}")).unwrap();
@@ -681,7 +739,8 @@ mod tests {
             let all = std::fs::read_dir(dir.join("vault")).unwrap();
             let mut all: Vec<_> = all.map(|f| f.unwrap().path()).collect();
             all.sort();
-            all.into_iter().map(|f| std::fs::read(f).unwrap()).collect::<Vec<_>>()
+            let read = |f: std::path::PathBuf| (f.clone(), std::fs::read(f).unwrap());
+            all.into_iter().map(read).collect::<Vec<_>>()
         };
         let before = files();
         let refusals: [(i32, Arc<dyn KeyStore>); 4] = [
@@ -694,13 +753,29 @@ mod tests {
         for (code, refusing) in refusals {
             if code == 5 {
                 keys.cut_off();
-                let store = open(refusing.clone());
                 let forget = Some(|| touched(held.storage()));
-                let e = run_logout(|| store.delete(&held), forget, held.name()).unwrap_err();
+                let store = open(refusing.clone());
+                let e = run_logout(&store.lock, || store.delete(&held), forget, held.name()).unwrap_err();
                 assert_eq!((e.exit_code(), files()), (code, before.clone()));
+            } else {
+                // No key is read, so it goes through.
+                let store = open(refusing.clone());
+                let forget = Some(|| Ok(true));
+                let done = run_logout(&store.lock, || store.delete(&held), forget, held.name()).unwrap();
+                assert!(done.session_removed && done.browser_profile_removed == Some(true));
+                assert_eq!(files().len(), before.len() - 1);
+                for (path, bytes) in &before {
+                    std::fs::write(path, bytes).unwrap();
+                }
             }
-            let sign_in = open(refusing.clone()).held(&held).err().unwrap();
-            assert_eq!((sign_in.exit_code(), files()), (code, before.clone()));
+            // With a session to replace, and beside another profile's.
+            for who in [&held, &new] {
+                let e = sign_in(&open(refusing.clone()), who).unwrap_err();
+                assert_eq!((e.exit_code(), files()), (code, before.clone()), "{e}");
+            }
+            // What `auth status` goes by: refused is not damaged.
+            let e = open(refusing.clone()).held(&held).err().unwrap();
+            assert_eq!((e.exit_code(), files()), (code, before.clone()), "{e}");
             let e = remove_leftover_from(&open(refusing), &left, touched).unwrap_err();
             assert_eq!((e.exit_code(), files()), (code, before.clone()));
         }
@@ -709,8 +784,52 @@ mod tests {
         assert_eq!(files().len(), before.len() - 1);
         // An entry that does not parse is lost, not refused.
         assert!(matches!(open(keys.clone()).held(&held), Ok(Held::Lost(_))));
+        // With the key lost nothing could be stored: each names the way out.
         keys.forget();
-        assert!(matches!(open(keys.clone()).held(&held), Ok(Held::Lost(e)) if e.reason() == Some(KEY_UNUSABLE)));
+        let before = files();
+        let mut found = Leftovers::new(BIN, &profiles).unwrap();
+        let listed = open(keys.clone()).leftovers(&LeftoversArgs::default(), &mut found);
+        let lost = [
+            sign_in(&open(keys.clone()), &held),
+            sign_in(&open(keys.clone()), &new),
+            remove_leftover_from(&open(keys.clone()), &left, touched),
+            listed,
+        ];
+        for e in lost.map(Result::unwrap_err) {
+            assert_eq!((e.exit_code(), files()), (1, before.clone()));
+            assert!(e.remedy().unwrap().starts_with("labcorp auth reset"), "{e}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session that was deleted while another process kept the refresh lock:
+    /// the browser profile goes too, and the error is the lock's. A session
+    /// that stayed keeps the browser profile, and an error with no remedy of
+    /// its own names the command to run again.
+    #[test]
+    fn a_logout_without_the_lock_removes_the_browser_profile_too() {
+        let lock = own_lock().wait_at_most(std::time::Duration::from_millis(50));
+        let forgotten = Cell::new(false);
+        let browser = || {
+            forgotten.set(true);
+            Ok(true)
+        };
+        let held = |f: &dyn Fn() -> Result<LoggedOut, CliError>| RefreshLock::at(lock.path()).hold(|| Ok(f())).unwrap();
+        let e = held(&|| run_logout(&lock, || Ok(true), Some(browser), &home())).unwrap_err();
+        assert_eq!(e.exit_code(), 5, "{e}");
+        assert!(forgotten.replace(false), "the browser profile stayed");
+        let remedy = e.remedy().unwrap();
+        assert!(remedy.contains("the browser profile was removed"), "{remedy}");
+        assert!(remedy.contains(&format!("{BIN} auth logout --profile")), "{remedy}");
+
+        let stays = || Err(CliError::Other("deleting the entry: no".into()));
+        let e = run_logout(&lock, stays, Some(browser), &home()).unwrap_err();
+        assert!(!forgotten.get());
+        let remedy = e.remedy().unwrap();
+        assert!(remedy.contains("left in place"), "{remedy}");
+        assert!(
+            remedy.contains(&format!("{BIN} auth logout --profile {}", home())),
+            "{remedy}"
+        );
     }
 }

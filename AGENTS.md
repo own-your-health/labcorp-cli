@@ -79,7 +79,8 @@ renewed session and new API cookies are written back at once. No password
 is ever stored or sent by `labcorp`.
 
 Every write and removal of a session goes through `SessionStore::lock`; the
-lock is not re-entrant. Under it a run reads the stored session again
+lock is not re-entrant, and no hold is longer than another run waits (75 s):
+a login to the API, the renewal and the login again are three holds. Under it a run reads the stored session again
 (`Client::stored_now`) and uses what another run renewed. One with another
 `captured_at` is a later sign-in, possibly another person's: it is neither
 used nor overwritten. Only `Held::Lost` may be called damaged: a keychain that

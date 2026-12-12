@@ -32,9 +32,15 @@
   meanwhile, and `auth login` neither.
 - `profiles remove` deletes the browser profile first, and with Chrome open on
   it changes nothing. `auth logout` leaves the browser profile when the session
-  could not be deleted.
-- A keychain that denies the read, does not answer or is out of reach changes
-  nothing. `auth login` reads the key before the window opens.
+  could not be deleted, and removes it when only the refresh lock was not had.
+- A keychain that denies the read, does not answer or is out of reach stops a
+  sign-in and the removal of a leftover with nothing changed. `auth logout` and
+  `profiles remove` read no key. With the keychain out of reach `auth logout`
+  leaves both the session and the browser profile; `profiles remove` deletes
+  the browser profile before it stops (exit 5), and running it again finishes.
+- `auth login` reads the key before the window opens, whoever's sessions the
+  vault has. With nothing stored for any profile it reads the key only to store
+  the session.
 - `auth reset` says that it covers every `--config`, since they share the
   vault, and that Labcorp is not told.
 - cli-common v0.55.0 and medical-common v0.6.16 (were v0.33.5 and v0.6.10).

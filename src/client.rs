@@ -271,8 +271,7 @@ impl<'k> Client<'k> {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
-        let keep = self.keep;
-        let r = keep.alone(&mut || self.open_api_session_once()).map_err(|e| {
+        let r = self.open_api_session_within_waits().map_err(|e| {
             if e.reason().is_some() {
                 e
             } else {
@@ -285,38 +284,60 @@ impl<'k> Client<'k> {
         r
     }
 
-    /// [`open_api_session`](Self::open_api_session), with no other labcorp
-    /// writing meanwhile. A session another run has opened since this one
-    /// read is used instead.
-    fn open_api_session_once(&mut self) -> Result<(), CliError> {
+    /// The API login, the token's renewal and the login again, each with no
+    /// other labcorp writing meanwhile, and the lock given up in between: all of
+    /// it can take longer than another run waits for the lock. Each reads the
+    /// stored session again.
+    fn open_api_session_within_waits(&mut self) -> Result<(), CliError> {
+        let keep = self.keep;
+        let mut refused = None;
+        keep.alone(&mut || {
+            refused = self.login_to_api()?;
+            Ok(())
+        })?;
+        let Some(first) = refused else {
+            return Ok(());
+        };
+        if self.renewed {
+            return Err(self.not_accepted(first));
+        }
+        self.renew()?;
+        keep.alone(&mut || match self.login_to_api()? {
+            None => Ok(()),
+            Some(status) => Err(self.not_accepted(status)),
+        })
+    }
+
+    fn not_accepted(&self, status: u16) -> CliError {
+        CliError::Auth(format!(
+            "POST {} answered {status}: the session was not accepted",
+            site::API_LOGIN_PATH
+        ))
+        .because(Reason::CredentialRefused)
+        .with_remedy(format!(
+            "{BIN} auth login --browser --profile {} --overwrite",
+            self.profile
+        ))
+    }
+
+    /// One login to the API, unless another run has opened a session since this
+    /// one read: that is used instead. The status, when the token was refused.
+    fn login_to_api(&mut self) -> Result<Option<u16>, CliError> {
         if let Some(now) = self.stored_now()? {
             let opened = now.api_cookies.is_some() && text(&now.api_cookies) != text(&self.session.api_cookies);
             self.session = now;
             if opened {
-                return Ok(());
+                return Ok(None);
             }
         }
         self.api_opened = true;
         let url = self.url(site::API_LOGIN_PATH)?;
-        let mut answer = self.post_login(&url)?;
-        if matches!(answer.0, 401 | 403) && !self.renewed {
-            self.renew_once().map_err(renewal_failed)?;
-            answer = self.post_login(&url)?;
-        }
+        let answer = self.post_login(&url)?;
         let (status, set) = answer;
         let what = format!("POST {}", site::API_LOGIN_PATH);
         match status {
             200..=299 => {}
-            401 | 403 => {
-                return Err(
-                    CliError::Auth(format!("{what} answered {status}: the session was not accepted"))
-                        .because(Reason::CredentialRefused)
-                        .with_remedy(format!(
-                            "{BIN} auth login --browser --profile {} --overwrite",
-                            self.profile
-                        )),
-                )
-            }
+            401 | 403 => return Ok(Some(status)),
             429 => return Err(CliError::Upstream(format!("{what} answered HTTP 429")).because(RATE_LIMITED)),
             s => return Err(CliError::Upstream(format!("{what} answered HTTP {s}"))),
         }
@@ -326,7 +347,8 @@ impl<'k> Client<'k> {
             )));
         };
         self.session.api_cookies = Some(Secret::new(cookies));
-        self.store()
+        self.store()?;
+        Ok(None)
     }
 
     /// One `POST` to the API sign-in: its status, and the API host's cookies
