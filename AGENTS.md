@@ -14,12 +14,11 @@ Every `pk-cli-*` stays on the cli-common tag medical-common pins.
 | File | Owns |
 |---|---|
 | `src/cli.rs` | the clap tree |
-| `src/app.rs` | dispatch, and the commands that need no sign-in: `profiles`, `config`, `info`, `completions`, `self-update` |
-| `src/source.rs` | which configured profile a command reads as (`resolve_profile`); `--profile` refused where no login is used |
+| `src/app.rs` | dispatch, and the commands that need no sign-in: `profiles` (`Host`, what they remove), `config`, `info`, `completions`, `self-update` |
 | `src/auth.rs` | `auth login`, `status`, `logout` of one `--profile`, `auth reset`; the browser-profile seams |
-| `src/session.rs` | `SessionStore`: a profile's session in the vault; the only code that knows where it lives |
+| `src/session.rs` | `SessionStore`: a profile's session in the vault, and the refresh lock around every write; the only code that knows where it lives |
 | `src/site.rs` | the sign-in: what the capture reads from the Chrome window, and the read that confirms it (`SESSION_CHECK_PATH`, `judge`) |
-| `src/client.rs` | the portal API reads: bearer, pacing, no redirects, answers to exit codes (`judge`), token renewal from Okta's session (`renew`) |
+| `src/client.rs` | the portal API reads: bearer, pacing, no redirects, answers to exit codes (`judge`), token renewal from Okta's session (`renew`); `Stored`, the session shared with other runs |
 | `src/commands.rs` | the commands that read as a profile (`check_args` before anything is read); `Site`, the reads; `stream`, the export |
 | `src/portal.rs` | the API's answers into the model: people (`household`, `Person::scope`), result headers, result detail |
 | `src/fhir.rs` | the FHIR mapping (`docs/fhir.md`), ids from Labcorp's own (a person's a digest), decimals in their written spelling |
@@ -50,13 +49,17 @@ These come from the household's plan and are not negotiable.
 
 ## Profiles and the session
 
-A profile is cli-common's (`pk_cli_config::profile`, DESIGN.md §2.5):
-configured in labcorp's config (`profiles add`), resolved by
-`profile::resolve` from `--profile` or `LABCORP_PROFILE` (missing, malformed
-or unknown is exit 2 listing the configured names; a lone profile is never
-picked). A command that uses no login refuses `--profile` given as a flag.
+A profile is cli-common's (`pk_cli_config::profile`, DESIGN.md §2.5), and
+`profiles` is its `ProfilesWithoutAdopt`. A command that uses a sign-in calls
+`Ctx::profile` (`require_profile`) before any other work: a missing or
+unknown `--profile` is exit 2, listing the configured names. Nothing else
+picks one. A new command goes into the table in `tests/profile_required.rs`.
 
-A session is the vault entry `<profile>/session`
+Pass the `StoredProfile` on, not its name: `storage()` is for keys, `name()`
+for messages. A rename then moves nothing. Config writes go through
+`ConfigStore::update`, with the request done before it.
+
+A session is the vault entry `<storage name>/session`
 (`pk_cli_auth::vault::Vault::for_binary("labcorp")`): the access token and
 its expiry, the Okta cookies (`login-patient.labcorp.com`) and the API
 host's cookies as `Cookie` headers, the browser's user agent, and when it
@@ -74,6 +77,13 @@ Okta cookies and a fresh PKCE pair, the code read from the redirect's
 `Location` without following it, then exchanged at the token endpoint. The
 renewed session and new API cookies are written back at once. No password
 is ever stored or sent by `labcorp`.
+
+Every write and removal of a session goes through `SessionStore::lock`; the
+lock is not re-entrant. Under it a run reads the stored session again
+(`Client::stored_now`) and uses what another run renewed. One with another
+`captured_at` is a later sign-in, possibly another person's: it is neither
+used nor overwritten. Only `Held::Lost` may be called damaged: a keychain that
+refused, did not answer or is out of reach is an error, whatever its `reason`.
 
 Sign-in credentials for the household's accounts live in 1Password. A
 session filling a sign-in reads them with `op read` and pipes them into the

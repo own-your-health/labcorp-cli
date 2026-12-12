@@ -1,19 +1,23 @@
 //! The portal reads end to end, in-process, against a loopback server that
 //! answers with the synthetic fixtures in `tests/fixtures/site/` (their
 //! README has the household) and plays Okta's renewal. The session is
-//! built in the test and a renewed one is kept in memory (`Kept`): no
-//! keychain item or vault is read or written, and nothing is contacted
-//! beyond 127.0.0.1.
+//! built in the test and a renewed one is kept in memory (`Kept`), or in a
+//! vault under a temp dir whose key is held in memory: no keychain item is
+//! read or written, and nothing is contacted beyond 127.0.0.1.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-use labcorp::client::{Client, Endpoints, Keep};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use labcorp::app::Config;
+use labcorp::client::{Client, Endpoints, Keep, Stored};
 use labcorp::commands::{self, Site};
-use labcorp::session::Session;
-use pk_cli_config::profile::ProfileName;
+use labcorp::session::{Session, SessionStore};
+use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile, NEWER_KEY};
 use pk_cli_core::CliError;
 use pk_cli_secrets::Secret;
 use pk_med_records::version::{decide, Filing};
@@ -381,7 +385,7 @@ type KeptSession = (String, Option<String>, Option<String>, Option<String>);
 struct Kept(Mutex<Vec<KeptSession>>);
 
 impl Keep for Kept {
-    fn keep(&self, _profile: &ProfileName, s: &Session) -> Result<(), CliError> {
+    fn keep(&self, s: &Session) -> Result<(), CliError> {
         self.0.lock().unwrap().push((
             s.access_token.expose().to_string(),
             s.renewed_at.clone(),
@@ -408,6 +412,12 @@ const FAR: u64 = 4_102_444_800;
 
 fn profile() -> ProfileName {
     ProfileName::parse("home").unwrap()
+}
+
+/// The profile `home` as a release before v0.3.0 added it.
+fn home() -> StoredProfile {
+    let profiles: Profiles = serde_json::from_str(r#"{"home":{}}"#).unwrap();
+    profiles.stored(&profile()).unwrap()
 }
 
 /// One person's export from the server, read back.
@@ -1102,10 +1112,14 @@ fn a_read_keeps_the_people_it_lists_and_their_labels_reach_the_stream() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.json");
     std::fs::write(&path, r#"{"profiles":{"home":{}}}"#).unwrap();
-    let store = || pk_cli_config::ConfigStore::new("labcorp").with_override(Some(path.clone()));
+    let store = || {
+        pk_cli_config::ConfigStore::new("labcorp")
+            .with_override(Some(path.clone()))
+            .with_lock_dir(&dir)
+    };
     let site = |s| {
         let client = Client::new(&profile(), s, &kept, server.endpoints()).unwrap();
-        Site::new(client, true).with_labels(store(), profile())
+        Site::new(client, true).with_labels(store(), home())
     };
     // The read lists the account, its dependent and the accepted linked
     // account, by patient id alone.
@@ -1148,8 +1162,10 @@ fn a_config_that_cannot_keep_the_people_does_not_stop_a_read() {
     // A members entry that does not read as one.
     std::fs::write(&path, r#"{"profiles":{"home":{"members":{"x":5}}}}"#).unwrap();
     let client = Client::new(&profile(), session(LIVE, FAR, None), &kept, server.endpoints()).unwrap();
-    let store = pk_cli_config::ConfigStore::new("labcorp").with_override(Some(path.clone()));
-    let mut site = Site::new(client, true).with_labels(store, profile());
+    let store = pk_cli_config::ConfigStore::new("labcorp")
+        .with_override(Some(path.clone()))
+        .with_lock_dir(&dir);
+    let mut site = Site::new(client, true).with_labels(store, home());
     let people = site.household().unwrap();
     assert_eq!(people.len(), 3);
     assert!(people.iter().all(|p| p.label.is_none()));
@@ -1204,4 +1220,168 @@ fn a_failed_api_login_is_asked_once_and_ends_the_run() {
     assert!(commands::ends_run(&first));
     assert_eq!(server.seen().len(), 1, "one login, no read");
     assert!(kept.0.lock().unwrap().is_empty());
+}
+
+/// Two runs, each holding the session as it was stored, that find it needs
+/// renewing: the second uses what the first stored, and asks Okta and the API
+/// for nothing.
+#[test]
+fn a_session_another_run_renewed_is_used() {
+    let server = Server::start();
+    let (dir, store) = vault("shared");
+    let (who, profiles) = (home(), || Ok(serde_json::from_str(r#"{"home":{}}"#).unwrap()));
+    for stale in [
+        session("dummy-old-token", 1, Some(OKTA_LIVE)),
+        session("dummy-stale-token", FAR, Some(OKTA_LIVE)),
+    ] {
+        store.put(&who, &stale).unwrap();
+        let stored = Stored::new(&store, &who, &profiles);
+        let run = || Client::new(who.name(), store.load(&who).unwrap(), &stored, server.endpoints()).unwrap();
+        let asked = || server.paths().iter().filter(|p| p.contains("/v1/token")).count();
+        let (before, mut first, mut second) = (asked(), run(), run());
+        first.get_json("/protected/patients/current").unwrap();
+        second.get_json("/protected/patients/current").unwrap();
+        assert_eq!(asked(), before + 1);
+        assert_eq!(store.load(&who).unwrap().access_token.expose(), RENEWED);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The profile is signed in to another account while a run goes on: the run
+/// stays with the account it started with, and leaves the new sign-in as it
+/// is. Its own token is renewed, or its API session opened again.
+#[test]
+fn a_run_stays_with_the_sign_in_it_started_with() {
+    let server = Server::start();
+    let (dir, store) = vault("swap");
+    let (who, profiles) = (home(), || Ok(serde_json::from_str(r#"{"home":{}}"#).unwrap()));
+    for held in [
+        session("dummy-old-token", 1, Some(OKTA_LIVE)),
+        session("dummy-stale-token", FAR, Some(OKTA_LIVE)),
+    ] {
+        store.put(&who, &held).unwrap();
+        let stored = Stored::new(&store, &who, &profiles);
+        let mut client = Client::new(who.name(), held, &stored, server.endpoints()).unwrap();
+        let mut other = session("dummy-other-account", FAR, Some("idx=dummy-okta-other"));
+        other.captured_at = "2026-01-01T00:10:00Z".into();
+        store.put(&who, &other).unwrap();
+        let before = server.seen().len();
+        client.get_json("/protected/patients/current").unwrap();
+        for s in &server.seen()[before..] {
+            let sent = format!("{:?}", s.headers);
+            assert!(!sent.contains("other"), "{sent}");
+        }
+        let kept = store.load(&who).unwrap();
+        assert_eq!(kept.access_token.expose(), "dummy-other-account");
+        assert_eq!(kept.renewed_at, None);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A renewal of a profile that was removed meanwhile stores nothing: gone
+/// before it, nothing is sent; gone while it runs, also with the name added
+/// again, the session is dropped.
+#[test]
+fn a_renewal_stores_nothing_for_a_removed_profile() {
+    let server = Server::start();
+    let (dir, store) = vault("gone");
+    let who = home();
+    let stale = || session("dummy-old-token", 1, Some(OKTA_LIVE));
+    let mut again = Profiles::new();
+    again.add(profile());
+    for now in [Profiles::new(), again] {
+        store.put(&who, &stale()).unwrap();
+        // As a removal does it: the session goes, then the config entry.
+        let profiles = || {
+            store.delete(&who).unwrap();
+            Ok(now.clone())
+        };
+        let stored = Stored::new(&store, &who, &profiles);
+        let mut client = Client::new(who.name(), stale(), &stored, server.endpoints()).unwrap();
+        assert!(client.get_json("/protected/patients/current").is_err());
+        assert!(store.get(&who).unwrap().is_none());
+    }
+    let (sent, unread) = (server.seen().len(), || panic!("the config was read"));
+    let stored = Stored::new(&store, &who, &unread);
+    let mut client = Client::new(who.name(), stale(), &stored, server.endpoints()).unwrap();
+    let e = client.get_json("/protected/patients/current").unwrap_err();
+    assert_eq!((e.exit_code(), server.seen().len()), (3, sent));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn vault(tag: &str) -> (std::path::PathBuf, SessionStore) {
+    let dir = std::env::temp_dir().join(format!("labcorp-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = SessionStore::with_vault(Vault::new(MemoryKeys::new(), dir.join("vault")));
+    (dir, store)
+}
+
+/// What v0.2.2 wrote (`fixtures/written-by-v0.2.2.json`) is read with no
+/// sign-in and no new key: the session, a person's label and the browser
+/// profile. A rename moves none of it, and the config keeps the shape v0.2.2
+/// reads until then.
+#[test]
+fn what_v0_2_2_stored_works_without_a_new_sign_in() {
+    let server = Server::start();
+    let dir = std::env::temp_dir().join(format!("labcorp-e2e-upgrade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("vault")).unwrap();
+    let old: Value = serde_json::from_str(include_str!("fixtures/written-by-v0.2.2.json")).unwrap();
+    let path = dir.join("config.json");
+    std::fs::write(&path, old["config"].to_string()).unwrap();
+    for (file, sealed) in old["vault"].as_object().unwrap() {
+        let bytes = STANDARD.decode(sealed.as_str().unwrap()).unwrap();
+        std::fs::write(dir.join("vault").join(file), bytes).unwrap();
+    }
+    let keys = std::sync::Arc::new(MemoryKeys::new());
+    let key = Secret::new(old["vault_key"].as_str().unwrap().to_string());
+    keys.set("vault-key", &key).unwrap();
+    // v0.2.2 kept Chrome's profile here, by the profile's name.
+    std::fs::create_dir_all(dir.join("piekstra.labcorp/browser-profile-adult1")).unwrap();
+    let sessions = SessionStore::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+    let config = || {
+        let store = pk_cli_config::ConfigStore::new("labcorp").with_override(Some(path.clone()));
+        store.with_lock_dir(&dir)
+    };
+    let name = |n: &str| ProfileName::parse(n).unwrap();
+    let profiles = || Ok(config().load::<Config>().unwrap().profiles);
+    let stored = |n: &str| profiles().unwrap().stored(&name(n)).unwrap();
+    let files = || {
+        let all = std::fs::read_dir(dir.join("vault")).unwrap();
+        let mut all: Vec<String> = all.map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        all.retain(|f| !f.starts_with('.'));
+        all.sort();
+        all
+    };
+    let before = files();
+    assert_eq!(before.len(), 2);
+    let sam = |who: &StoredProfile| {
+        let kept = Stored::new(&sessions, who, &profiles);
+        let session = sessions.load(who).unwrap();
+        let client = Client::new(who.name(), session, &kept, server.endpoints()).unwrap();
+        let mut site = Site::new(client, true).with_labels(config(), who.clone());
+        let people = site.household().unwrap();
+        people.into_iter().find(|p| p.id == "SYNP000002").unwrap().label
+    };
+
+    let adult1 = stored("adult1");
+    assert_eq!(sam(&adult1).as_deref(), Some("kid1"));
+    let raw = || std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !raw().contains(NEWER_KEY) && !raw().contains("storage_name"),
+        "{}",
+        raw()
+    );
+
+    let renamed = config().update(|c: &mut Config| c.profiles.rename(&name("adult1"), &name("home")));
+    renamed.unwrap();
+    let home = stored("home");
+    assert_eq!(sam(&home).as_deref(), Some("kid1"));
+    for who in [&adult1, &home] {
+        assert!(pk_cli_browser::named_profile_exists_in(&dir, "labcorp", who.storage()).unwrap());
+    }
+    assert_eq!(files(), before);
+    assert_eq!(keys.writes(), 1, "the key stays the one v0.2.2 made");
+    assert!(raw().contains(NEWER_KEY));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

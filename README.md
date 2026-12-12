@@ -102,9 +102,18 @@ person's id, and is kept in labcorp's config with no name beside it. `records ex
 or after D; `results list --since D` goes by the collection day.
 `docs/fhir.md` describes the FHIR the export writes.
 
-There is no default profile. Every command that signs in or reads takes
-`--profile <NAME>` (or `LABCORP_PROFILE`), and a lone profile is never
-picked for you.
+Every command that uses a sign-in takes `--profile <NAME>`. No variable,
+default or lone profile stands in for it: without it, or with a profile that
+is not configured, the command is exit 2 and lists the configured profiles,
+before the Keychain is read or a request made. `profiles`, `config`, `auth
+reset`, `info`, `self-update` and `completions` refuse `--profile` (exit 2).
+
+`labcorp profiles rename <FROM> <TO>` keeps the profile signed in, with its
+people and labels. A profile removed and added again starts signed out.
+`labcorp profiles leftovers` lists the sessions and browser profiles that no
+profile in the config has, and `--remove <STORAGE_NAME>` deletes one, after
+asking or with `--force`. Another `--config` of yours may still use a listed
+one.
 
 ## What needs a person
 
@@ -112,7 +121,7 @@ picked for you.
 |---|---|
 | Signing in, in the Chrome window `auth login --browser` opens | Labcorp's sign-in page: your email and password, its cookie banner, and any code Labcorp sends by text or email. `labcorp` never stores or sends a password. |
 | The macOS Keychain dialog, once per new or upgraded `labcorp` build | The session is sealed with a key in your Keychain; choose "Always Allow". A build waiting on that dialog hangs until you answer it. |
-| `auth reset` and `profiles remove` | They delete; at a terminal they ask, and elsewhere they need `--force` (exit 6 without it). |
+| `auth reset`, `profiles remove` and `profiles leftovers --remove` | They delete; at a terminal they ask, and elsewhere they need `--force` (exit 6 without it). |
 
 Everything else runs unattended while the session lasts: listing,
 downloading, exporting and `medrec import`.
@@ -123,6 +132,10 @@ The sign-in hands `labcorp` two things:
 - the web app's access token, which expires on Labcorp's schedule
   (`auth status` shows when, as `token_expires_at`);
 - Labcorp's sign-in session cookies.
+
+A command stays with the sign-in it started with. When you sign the profile in
+again while it runs, it goes on as the first account and leaves the new
+sign-in as it is.
 
 When the token expires, `labcorp` renews it from the sign-in session the way
 the web app does, with no password, and keeps the new one
@@ -146,11 +159,13 @@ host is exit 2 before anything is sent. `docs/api.md` lists the reads.
 
 | Command | What |
 |---|---|
-| `profiles list\|add\|remove` | the configured accounts (`profile-list/v1`) |
+| `profiles list` | the configured accounts (`profile-list/v1`) |
+| `profiles add\|rename\|remove` | change them (`profile-change/v1`) |
+| `profiles leftovers [--remove <STORAGE_NAME>]` | what is kept for no profile in this config (`profile-leftovers/v1`, `profile-leftover-removed/v1`) |
 | `auth login --browser --profile <NAME>` | sign in in a Chrome window; one read checks the session before it is stored (`auth-login/v1`) |
 | `auth status --profile <NAME>` | whether a session is stored and until when its token is good; sends nothing (`auth-status/v1`) |
 | `auth logout --profile <NAME>` | remove the session, then the kept browser profile (`auth-logout/v1`) |
-| `auth reset` | remove every session and the vault's key (`auth-reset/v1`) |
+| `auth reset` | remove every session and the vault's key, for every `--config` (`auth-reset/v1`): the way out when the key is lost or damaged. Labcorp is not told |
 | `patients list` | everyone the login reads, with their labels (`patient-list/v1`) |
 | `patients label --patient <ID> (<WHO> \| --clear)` | set or clear the household's own name for one of them; makes no request (`patient-list/v1`) |
 | `results list [--patient ID] [--since D] [--until D]` | results, newest collection first (`result-list/v1`) |
@@ -171,7 +186,7 @@ Every command takes `-q`, and every command but `records export --ndjson` takes 
   under `~/.config/labcorp/vault/` sealed with one key in the macOS
   Keychain (service `piekstra.labcorp`, account `vault-key`).
 - The Chrome profile each `--browser` sign-in keeps, so Labcorp remembers
-  the device: `~/Library/Application Support/piekstra.labcorp/browser-profile-<NAME>`.
+  the device: `~/Library/Application Support/piekstra.labcorp/browser-profile-<storage name>`.
   Its site storage is cleared on each launch; `--fresh-profile` signs in
   without it.
 - The config: `~/.config/labcorp/config.json`, written `0600`: the profile
@@ -179,6 +194,10 @@ Every command takes `-q`, and every command but `records export --ndjson` takes 
   has listed. No Labcorp id, no name, no secret. A patient id is handled as
   the Labcorp id it comes from, so keep the file to yourself; `config show`
   prints counts in place of the ids and labels.
+
+A profile's storage name is the name it was added with; a profile added by
+v0.3.0 or later has 16 random hex digits after it. A rename does not change
+it. One vault serves every `--config`.
 
 ## Licence
 

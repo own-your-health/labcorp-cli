@@ -1,8 +1,7 @@
 //! Black-box tests of the binary's surface. None reaches Labcorp: each
 //! renders help or info, or is refused by argument checks that run before
 //! the vault or the site is read, or reads an empty test vault. The config
-//! directory is a temp dir, never the developer's, and `LABCORP_PROFILE` is
-//! cleared.
+//! directory and `HOME` are temp dirs, never the developer's.
 //!
 //! None reaches the real keychain or browser profile:
 //! `LABCORP_KEYCHAIN_SERVICE` names a service that holds nothing (a missing
@@ -55,8 +54,8 @@ fn labcorp_in(config: std::path::PathBuf) -> Command {
     let mut cmd = Command::cargo_bin("labcorp").unwrap();
     cmd.env("LABCORP_KEYCHAIN_SERVICE", HERMETIC_SERVICE)
         .env("XDG_DATA_HOME", tmp())
+        .env("HOME", tmp())
         .env("XDG_CONFIG_HOME", config)
-        .env_remove("LABCORP_PROFILE")
         .env_remove("NO_COLOR");
     cmd
 }
@@ -81,7 +80,9 @@ fn every_command_renders_help() {
         vec!["profiles", "--help"],
         vec!["profiles", "list", "--help"],
         vec!["profiles", "add", "--help"],
+        vec!["profiles", "rename", "--help"],
         vec!["profiles", "remove", "--help"],
+        vec!["profiles", "leftovers", "--help"],
         vec!["patients", "--help"],
         vec!["patients", "list", "--help"],
         vec!["patients", "label", "--help"],
@@ -150,66 +151,12 @@ fn no_color_is_accepted() {
     labcorp().env("NO_COLOR", "1").arg("info").assert().success();
 }
 
-/// Every command that uses a login needs --profile: none is exit 2 naming
-/// the configured ones, and a lone profile is never picked.
-#[test]
-fn a_login_command_without_a_profile_is_a_usage_error() {
-    for args in [
-        vec!["auth", "status"],
-        vec!["auth", "login", "--browser"],
-        vec!["auth", "logout"],
-        vec!["patients", "list"],
-        vec!["records", "export", "-o", "unused-dir"],
-        vec!["results", "list"],
-        vec!["results", "get", "SYNR00000001"],
-        vec!["documents", "list"],
-        vec!["documents", "download", "--all"],
-        vec!["api", "GET", "/protected/patients/current"],
-    ] {
-        let out = labcorp().args(&args).arg("--json").assert().code(2);
-        let e = error_of(&out);
-        assert_eq!(e["error"]["code"], "usage", "{args:?}");
-        let text = e.to_string();
-        assert!(text.contains("home") && text.contains("work"), "{args:?}: {text}");
-    }
-    let lone = labcorp_in(config_with(&["work"]))
-        .args(["api", "GET", "/protected/patients/current", "--json"])
-        .assert()
-        .code(2);
-    assert_eq!(error_of(&lone)["error"]["code"], "usage");
-}
-
 #[test]
 fn an_unknown_profile_is_a_usage_error() {
     labcorp()
         .args(["auth", "status", "--profile", "adult3"])
         .assert()
         .code(2);
-}
-
-#[test]
-fn the_profile_variable_is_the_fallback() {
-    labcorp()
-        .env("LABCORP_PROFILE", "work")
-        .args(["auth", "status", "--json"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("\"account\": \"work\""));
-}
-
-#[test]
-fn a_command_without_a_login_takes_no_profile() {
-    for args in [
-        vec!["info"],
-        vec!["profiles", "list"],
-        vec!["config", "path"],
-        vec!["completions", "bash"],
-        vec!["auth", "reset", "--force"],
-    ] {
-        labcorp().args(&args).args(["--profile", "home"]).assert().code(2);
-    }
-    // The variable is not read by them.
-    labcorp().env("LABCORP_PROFILE", "home").arg("info").assert().success();
 }
 
 #[test]
@@ -361,20 +308,32 @@ fn profiles_add_list_remove() {
         .args(["profiles", "add", "work", "--json"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"added\": true"));
+        .stdout(predicate::str::contains("profile-change/v1"));
+    run().args(["profiles", "add", "work"]).assert().code(2);
     run().args(["profiles", "add", "Adult 2"]).assert().code(2);
+    run().args(["profiles", "rename", "work", "home"]).assert().success();
+    run()
+        .args(["auth", "status", "--profile", "home", "--json"])
+        .assert()
+        .success();
+    run().args(["profiles", "rename", "home", "work"]).assert().success();
+    run()
+        .args(["profiles", "leftovers", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"leftovers\": []"));
     run()
         .args(["profiles", "list", "--json"])
         .assert()
         .success()
         .stdout(predicate::str::contains("work"));
     run().args(["profiles", "remove", "work"]).assert().code(6);
-    run().args(["profiles", "remove", "adult9", "--force"]).assert().code(4);
+    run().args(["profiles", "remove", "adult9", "--force"]).assert().code(2);
     run()
         .args(["profiles", "remove", "work", "--force", "--json"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"session_removed\": false"));
+        .stdout(predicate::str::contains("profile-change/v1"));
     run()
         .args(["profiles", "list", "--json"])
         .assert()

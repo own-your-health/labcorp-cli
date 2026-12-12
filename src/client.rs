@@ -15,6 +15,10 @@
 //! session has ended too, the answer is exit 3 with the sign-in that starts
 //! a new one.
 //!
+//! A run stays with the sign-in it started with. It takes a session that
+//! another run renewed, but not one of a later sign-in, which can be another
+//! person's account, and does not write its own over that.
+//!
 //! Reads are paced ([`PACE`]) and never retried on their own, past the one
 //! retry after a new API session.
 
@@ -24,7 +28,8 @@ use std::time::{Duration, Instant};
 use pk_cli_auth::oauth::{
     code_from_callback, random_token, AuthorizationRequest, ClientAuth, Pkce, TokenRequest, TokenResponse,
 };
-use pk_cli_config::profile::ProfileName;
+use pk_cli_auth::profile::store_renewal;
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
 use pk_cli_core::{transport, CliError, Reason};
 use pk_cli_secrets::Secret;
 use reqwest::blocking::Response;
@@ -75,14 +80,52 @@ impl Default for Endpoints {
     }
 }
 
-/// Where a renewed session is written: the vault, or a test's closure.
+/// Where the session is kept between runs: the vault ([`Stored`]), or a
+/// test's own.
 pub trait Keep {
-    fn keep(&self, profile: &ProfileName, session: &Session) -> Result<(), CliError>;
+    /// Run `renew` with no other labcorp writing a session meanwhile.
+    fn alone(&self, renew: &mut dyn FnMut() -> Result<(), CliError>) -> Result<(), CliError> {
+        renew()
+    }
+    /// The session as it is stored now, which another run may have renewed.
+    fn now(&self) -> Result<Option<Session>, CliError> {
+        Ok(None)
+    }
+    fn keep(&self, session: &Session) -> Result<(), CliError>;
 }
 
-impl Keep for SessionStore {
-    fn keep(&self, profile: &ProfileName, session: &Session) -> Result<(), CliError> {
-        self.put(profile, session)
+/// The vault's session of one profile. A session is written under the
+/// refresh lock, and not for a profile that was removed meanwhile.
+pub struct Stored<'a> {
+    store: &'a SessionStore,
+    profile: &'a StoredProfile,
+    profiles: &'a dyn Fn() -> Result<Profiles, CliError>,
+}
+
+impl<'a> Stored<'a> {
+    /// `profiles` reads the config's profiles as they are now.
+    pub fn new(
+        store: &'a SessionStore,
+        profile: &'a StoredProfile,
+        profiles: &'a dyn Fn() -> Result<Profiles, CliError>,
+    ) -> Stored<'a> {
+        Stored {
+            store,
+            profile,
+            profiles,
+        }
+    }
+}
+
+impl Keep for Stored<'_> {
+    fn alone(&self, renew: &mut dyn FnMut() -> Result<(), CliError>) -> Result<(), CliError> {
+        self.store.lock.hold(renew)
+    }
+    fn now(&self) -> Result<Option<Session>, CliError> {
+        self.store.load(self.profile).map(Some)
+    }
+    fn keep(&self, session: &Session) -> Result<(), CliError> {
+        store_renewal(self.profiles, self.profile, |_| self.store.put(self.profile, session))
     }
 }
 
@@ -93,6 +136,8 @@ pub struct Client<'k> {
     session: Session,
     keep: &'k dyn Keep,
     last: Option<Instant>,
+    /// Whether the profile was signed in again since this run started.
+    replaced: bool,
     /// Whether this run renewed the token already: Okta is asked once.
     renewed: bool,
     /// Whether an API session was opened since the last read that passed:
@@ -132,6 +177,7 @@ impl<'k> Client<'k> {
             session,
             keep,
             last: None,
+            replaced: false,
             renewed: false,
             api_opened: false,
             failed: None,
@@ -170,8 +216,9 @@ impl<'k> Client<'k> {
     }
 
     /// One read, renewing the token first when it is due, opening an API
-    /// session first when there is none, and once more on a 401 or 403. The
-    /// answer is not judged.
+    /// session first when there is none, and once more on a 401 or 403 (a
+    /// session another run opened meanwhile is tried first). The answer is
+    /// not judged.
     pub fn get(&mut self, path: &str, accept: &str, max: u64) -> Result<Answer, CliError> {
         let url = self.url(path)?;
         if self.session.expired(crate::time::now(), SKEW) {
@@ -181,7 +228,7 @@ impl<'k> Client<'k> {
             self.open_api_session()?;
         }
         let mut a = self.send(&url, accept, max)?;
-        if matches!(a.status, 401 | 403) && !self.api_opened {
+        while matches!(a.status, 401 | 403) && !self.api_opened {
             self.open_api_session()?;
             a = self.send(&url, accept, max)?;
         }
@@ -191,6 +238,27 @@ impl<'k> Client<'k> {
             self.api_opened = false;
         }
         Ok(a)
+    }
+
+    /// The session as it is stored now, if it is still this run's sign-in:
+    /// another run may have renewed it. `None` when the profile was signed in
+    /// again meanwhile, which can be another account: the run goes on with the
+    /// sign-in it started with, and leaves the new one as it is. Asked with no
+    /// other labcorp writing ([`Keep::alone`]).
+    fn stored_now(&mut self) -> Result<Option<Session>, CliError> {
+        let now = self.keep.now()?;
+        self.replaced = now
+            .as_ref()
+            .is_some_and(|now| now.captured_at != self.session.captured_at);
+        Ok(now.filter(|_| !self.replaced))
+    }
+
+    /// Keep the session, unless a newer sign-in is stored.
+    fn store(&self) -> Result<(), CliError> {
+        if self.replaced {
+            return Ok(());
+        }
+        self.keep.keep(&self.session)
     }
 
     /// A new API session, the way the web app opens one: the access token
@@ -203,7 +271,8 @@ impl<'k> Client<'k> {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
-        let r = self.open_api_session_once().map_err(|e| {
+        let keep = self.keep;
+        let r = keep.alone(&mut || self.open_api_session_once()).map_err(|e| {
             if e.reason().is_some() {
                 e
             } else {
@@ -216,12 +285,22 @@ impl<'k> Client<'k> {
         r
     }
 
+    /// [`open_api_session`](Self::open_api_session), with no other labcorp
+    /// writing meanwhile. A session another run has opened since this one
+    /// read is used instead.
     fn open_api_session_once(&mut self) -> Result<(), CliError> {
+        if let Some(now) = self.stored_now()? {
+            let opened = now.api_cookies.is_some() && text(&now.api_cookies) != text(&self.session.api_cookies);
+            self.session = now;
+            if opened {
+                return Ok(());
+            }
+        }
         self.api_opened = true;
         let url = self.url(site::API_LOGIN_PATH)?;
         let mut answer = self.post_login(&url)?;
         if matches!(answer.0, 401 | 403) && !self.renewed {
-            self.renew()?;
+            self.renew_once().map_err(renewal_failed)?;
             answer = self.post_login(&url)?;
         }
         let (status, set) = answer;
@@ -247,7 +326,7 @@ impl<'k> Client<'k> {
             )));
         };
         self.session.api_cookies = Some(Secret::new(cookies));
-        self.keep.keep(&self.profile, &self.session)
+        self.store()
     }
 
     /// One `POST` to the API sign-in: its status, and the API host's cookies
@@ -343,7 +422,8 @@ impl<'k> Client<'k> {
 
     /// A new access token from Okta's session, the way the web app gets one:
     /// an authorization request with `prompt=none`, then the code exchanged
-    /// with its PKCE verifier. The renewed session is kept at once. Every
+    /// with its PKCE verifier. The renewed session is kept at once. A token
+    /// another run has renewed meanwhile is used instead. Every
     /// failure carries a reason (an ended session's `CredentialRefused`,
     /// [`RATE_LIMITED`], [`UNREACHABLE`], else [`RENEWAL_FAILED`]) and is
     /// kept: a client asks Okta again only after a renewal that worked.
@@ -351,13 +431,19 @@ impl<'k> Client<'k> {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
-        let r = self.renew_once().map_err(|e| {
-            if e.reason().is_some() {
-                e
-            } else {
-                e.because(RENEWAL_FAILED)
+        let keep = self.keep;
+        let held = Secret::new(self.session.access_token.expose());
+        let mut renew = || {
+            if let Some(now) = self.stored_now()? {
+                let renewed = now.access_token.expose() != held.expose() && !now.expired(crate::time::now(), SKEW);
+                self.session = now;
+                if renewed {
+                    return Ok(());
+                }
             }
-        });
+            self.renew_once()
+        };
+        let r = keep.alone(&mut renew).map_err(renewal_failed);
         if let Err(e) = &r {
             self.failed = Some(e.clone());
         }
@@ -468,9 +554,21 @@ impl<'k> Client<'k> {
         self.session.expires_at = expires_at;
         self.session.okta_cookies = okta_cookies.map(Secret::new).or(Some(okta));
         self.session.renewed_at = Some(crate::time::rfc3339(now));
-        self.keep.keep(&self.profile, &self.session)?;
-        Ok(())
+        self.store()
     }
+}
+
+/// A renewal's failure, which always carries a reason.
+fn renewal_failed(e: CliError) -> CliError {
+    if e.reason().is_some() {
+        e
+    } else {
+        e.because(RENEWAL_FAILED)
+    }
+}
+
+fn text(secret: &Option<Secret>) -> Option<&str> {
+    secret.as_ref().map(Secret::expose)
 }
 
 /// The `error` an authorization answer carries, if any.

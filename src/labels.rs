@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::{ProfileName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use pk_med_records::dto::kind;
@@ -80,32 +80,23 @@ impl Members {
     }
 }
 
-/// The config's write lock, held until the file it returns is dropped: an
-/// exclusive advisory lock on `<config>.lock` beside the config. Every
-/// write of the config (a read's [`record`], `patients label`, `profiles
-/// add` and `profiles remove`) loads, changes and saves under it, so two
-/// labcorp processes (an export beside a `patients label`, exports of two
-/// profiles at once, a profile added meanwhile) never save over each
-/// other's change.
-pub(crate) fn lock(store: &ConfigStore) -> Result<std::fs::File, CliError> {
-    let path = store.path()?;
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "config.json".into());
-    name.push(".lock");
-    let lock = path.with_file_name(name);
-    let fail = |e: std::io::Error| CliError::Other(format!("locking labcorp's config ({}): {e}", lock.display()));
-    if let Some(dir) = lock.parent() {
-        std::fs::create_dir_all(dir).map_err(fail)?;
-    }
-    let mut open = std::fs::OpenOptions::new();
-    open.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    let file = open.open(&lock).map_err(fail)?;
-    file.lock().map_err(fail)?;
-    Ok(file)
+/// Change `profile`'s settings in one locked read-modify-write
+/// (`ConfigStore::update`), so a change another run of labcorp makes
+/// meanwhile is kept. A rename meanwhile is followed; a profile that was
+/// removed is an error, also when its name was added again. Nothing is
+/// written when `change` fails or changes nothing.
+fn update<R>(
+    store: &ConfigStore,
+    profile: &StoredProfile,
+    change: impl FnOnce(&mut Members) -> Result<R, CliError>,
+) -> Result<R, CliError> {
+    store.update(|config: &mut Config| {
+        let name = config.profiles.holder(profile)?;
+        let mut members: Members = config.profiles.settings(&name)?;
+        let done = change(&mut members)?;
+        config.profiles.set_settings(&name, &members)?;
+        Ok(done)
+    })
 }
 
 /// `config show`'s view of a profile's settings: how many people a read
@@ -139,8 +130,9 @@ fn relationship(p: &Person) -> &'static str {
 /// back, or changed relationship, or one is no longer listed, and then from
 /// a fresh read of it, changing no label: a `patients label` saved since
 /// the first read keeps its label.
-pub fn record(store: &ConfigStore, profile: &ProfileName, people: &mut [Person]) -> Result<(), CliError> {
-    let members: Members = store.load::<Config>()?.profiles.settings(profile)?;
+pub fn record(store: &ConfigStore, profile: &StoredProfile, people: &mut [Person]) -> Result<(), CliError> {
+    let profiles = store.load::<Config>()?.profiles;
+    let members: Members = profiles.settings(&profiles.holder(profile)?)?;
     let id_of: Vec<String> = people.iter().map(fhir::patient_id).collect();
     let stale = |p: &Person, m: Option<&Member>| {
         m.is_none_or(|m| m.relationship.as_deref() != Some(relationship(p)) || m.unlisted)
@@ -157,25 +149,23 @@ pub fn record(store: &ConfigStore, profile: &ProfileName, people: &mut [Person])
     if !changed {
         return Ok(());
     }
-    let _lock = lock(store)?;
-    let mut config = store.load::<Config>()?;
-    let mut fresh: Members = config.profiles.settings(profile)?;
-    for (id, m) in fresh.members.iter_mut() {
-        m.unlisted = !listed(id);
-    }
-    for (p, id) in people.iter().zip(&id_of) {
-        let m = fresh.members.entry(id.clone()).or_default();
-        m.relationship = Some(relationship(p).into());
-        m.unlisted = false;
-    }
-    config.profiles.set_settings(profile, &fresh)?;
-    store.save(&config)
+    update(store, profile, |fresh| {
+        for (id, m) in fresh.members.iter_mut() {
+            m.unlisted = !listed(id);
+        }
+        for (p, id) in people.iter().zip(&id_of) {
+            let m = fresh.members.entry(id.clone()).or_default();
+            m.relationship = Some(relationship(p).into());
+            m.unlisted = false;
+        }
+        Ok(())
+    })
 }
 
 /// `patients label --profile <NAME> --patient <ID> (<WHO> | --clear)`.
 pub fn run(
     store: &ConfigStore,
-    profile: &ProfileName,
+    profile: &StoredProfile,
     args: &LabelArgs,
     json: bool,
     quiet: bool,
@@ -190,13 +180,27 @@ pub fn run(
         (None, true) => None,
         _ => return Err(CliError::Usage("give a label or --clear, one of the two".into())),
     };
-    let _lock = lock(store)?;
-    let mut config = store.load::<Config>()?;
-    let before: Members = config.profiles.settings(profile)?;
-    let mut members = before.clone();
+    let (id, member) = update(store, profile, |members| {
+        set_label(members, profile.name(), &args.patient, who)
+    })?;
+    if member.unlisted && !quiet {
+        eprintln!("this person was not in the latest `patients list`: the sharing may have ended");
+    }
+    print(json, &id, &member);
+    Ok(())
+}
+
+/// Give the person `patient` names the label `who`, or none. Their id and
+/// what is kept of them now.
+fn set_label(
+    members: &mut Members,
+    profile: &ProfileName,
+    patient: &str,
+    who: Option<String>,
+) -> Result<(String, Member), CliError> {
     // No echo of --patient: it may be an id, which is handled as Labcorp's
     // own id for the person (medical-common DESIGN.md §1.3).
-    let q = args.patient.trim();
+    let q = patient.trim();
     let id = match members.members.keys().find(|id| is_the_id(q, id)) {
         Some(id) => id.clone(),
         None => match members.by_label(q) {
@@ -238,17 +242,9 @@ pub fn run(
         .members
         .get_mut(&id)
         .expect("the id was found among the members");
-    if member.unlisted && !quiet {
-        eprintln!("this person was not in the latest `patients list`: the sharing may have ended");
-    }
     member.label = who;
     let member = member.clone();
-    if members != before {
-        config.profiles.set_settings(profile, &members)?;
-        store.save(&config)?;
-    }
-    print(json, &id, &member);
-    Ok(())
+    Ok((id, member))
 }
 
 /// `w` as one shell word: as it is when it needs no quoting, else in single
@@ -308,28 +304,35 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, body).unwrap();
-        let store = ConfigStore::new(BIN).with_override(Some(path.clone()));
+        let store = ConfigStore::new(BIN)
+            .with_override(Some(path.clone()))
+            .with_lock_dir(&dir);
         (dir, store)
+    }
+
+    fn stored(store: &ConfigStore, name: &str) -> StoredProfile {
+        let profiles = store.load::<Config>().unwrap().profiles;
+        profiles.stored(&ProfileName::parse(name).unwrap()).unwrap()
     }
 
     #[test]
     fn a_read_adds_people_and_keeps_their_labels() {
         let (dir, store) = store("read", r#"{"profiles":{"home":{}}}"#);
-        let profile = ProfileName::parse("home").unwrap();
+        let (profile, home) = (stored(&store, "home"), ProfileName::parse("home").unwrap());
         let (alex, sam) = (person("1", Kind::Account), person("2", Kind::Dependent));
         let (alex_id, sam_id) = (fhir::patient_id(&alex), fhir::patient_id(&sam));
         let mut read = vec![alex.clone(), sam.clone()];
         record(&store, &profile, &mut read).unwrap();
         // A label set after the read; the next read lists Alex alone.
         let mut config = store.load::<Config>().unwrap();
-        let mut members: Members = config.profiles.settings(&profile).unwrap();
+        let mut members: Members = config.profiles.settings(&home).unwrap();
         members.members.get_mut(&alex_id).unwrap().label = Some("me".into());
-        config.profiles.set_settings(&profile, &members).unwrap();
+        config.profiles.set_settings(&home, &members).unwrap();
         store.save(&config).unwrap();
         let mut again = vec![alex.clone()];
         record(&store, &profile, &mut again).unwrap();
         assert_eq!(again[0].label.as_deref(), Some("me"));
-        let kept: Members = store.load::<Config>().unwrap().profiles.settings(&profile).unwrap();
+        let kept: Members = store.load::<Config>().unwrap().profiles.settings(&home).unwrap();
         assert_eq!(kept.members[&alex_id].label.as_deref(), Some("me"));
         assert_eq!(kept.members[&alex_id].relationship.as_deref(), Some("self"));
         assert_eq!(kept.members[&sam_id].relationship.as_deref(), Some("proxy"));
@@ -344,13 +347,13 @@ mod tests {
 
     #[test]
     fn settings_this_build_does_not_know_survive_a_write() {
-        let profile = ProfileName::parse("home").unwrap();
         let alex = person("1", Kind::Account);
         let id = fhir::patient_id(&alex);
         let body = format!(
             r#"{{"profiles":{{"home":{{"later":1,"members":{{"{id}":{{"label":"me","also_later":true}}}}}}}}}}"#
         );
         let (dir, store) = store("later", &body);
+        let profile = stored(&store, "home");
         let mut read = vec![alex];
         record(&store, &profile, &mut read).unwrap();
         let raw: serde_json::Value =
@@ -375,10 +378,10 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, n)| {
-                let (path, start, n) = (path.clone(), start.clone(), n.clone());
+                let (dir, path, start, n) = (dir.clone(), path.clone(), start.clone(), n.clone());
                 std::thread::spawn(move || {
-                    let store = ConfigStore::new(BIN).with_override(Some(path));
-                    let profile = ProfileName::parse(&n).unwrap();
+                    let store = ConfigStore::new(BIN).with_override(Some(path)).with_lock_dir(&dir);
+                    let profile = stored(&store, &n);
                     let mut people = vec![person(&i.to_string(), Kind::Account)];
                     start.wait();
                     record(&store, &profile, &mut people).unwrap();
@@ -420,5 +423,30 @@ mod tests {
         assert_eq!(shell_word("big kid"), "'big kid'");
         assert_eq!(shell_word("o'brien"), r"'o'\''brien'");
         assert_eq!(shell_word("$(x)"), "'$(x)'");
+    }
+
+    /// A read records its people for the profile it started as: under the new
+    /// name after a rename, and not at all for a profile added again under the
+    /// same name.
+    #[test]
+    fn people_go_to_the_profile_the_read_started_as() {
+        let (dir, store) = store("holder", r#"{"profiles":{"home":{}}}"#);
+        let name = |n: &str| ProfileName::parse(n).unwrap();
+        let reading = stored(&store, "home");
+        store
+            .update(|c: &mut Config| c.profiles.rename(&name("home"), &name("work")))
+            .unwrap();
+        record(&store, &reading, &mut [person("1", Kind::Account)]).unwrap();
+        let kept = |n: &str| -> Members { store.load::<Config>().unwrap().profiles.settings(&name(n)).unwrap() };
+        assert_eq!(kept("work").members.len(), 1);
+        store
+            .update(|c: &mut Config| {
+                assert!(c.profiles.remove(&name("work")) && c.profiles.add(name("work")));
+                Ok(())
+            })
+            .unwrap();
+        assert!(record(&store, &reading, &mut [person("2", Kind::Account)]).is_err());
+        assert!(kept("work").members.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1,0 +1,24 @@
+{
+  "synthetic": "Written by labcorp v0.2.2's own code (SessionStore::put, labels::record, ConfigStore::save) with dummy values. vault_key is the keychain item, made for this file.",
+  "config": {
+    "profiles": {
+      "adult1": {
+        "members": {
+          "l3a94d0f68e1805b2": {
+            "label": "kid1",
+            "relationship": "proxy"
+          },
+          "le85e521b5b493883": {
+            "relationship": "self"
+          }
+        }
+      },
+      "adult2": {}
+    }
+  },
+  "vault_key": "{\"format\":1,\"key\":\"abababababababababababababababababababababababababababababababab\"}",
+  "vault": {
+    "70ae2f61cf48afade9def9458e9969ff391a3f1debc3a5a22b48a40f2cec2739.pkv": "UEtWMWYzx3luVBf68P9e3YYXVOvEjKJVBfnwi1/YQearQwpnaV0xdnFaka45YlW0bvD+eOQsg5b8RJnPRFxKo1KDAs+/evF6DIK4JPulF28wBe096PLLFcEC9nBLSjVf8nUJL68FsoFyUgoN+EdLAAfNeAve94ECILaj7hdXMN25Db7rZTEM2RoxVU5wBcRuGqDNXbzq7ZE9Wg9xVRmOeiUvqJ3dpmS03HR6x8Y+FpTpcqTv4UmCI7QYG98A0YHzU/K+vT8pN80T3gU1VkcGco1vQ7BARZ0UYij7KXqYWpfesH6rkaPw1RqFsJAZnQdpQaBRDROO6Zmti2g+wtSFDlZvdOm8QY4cz+oWmJ0TaFK7SUd4jY4+2JL2VQSfjt0BFkHSKfw0Qgyr4mN45i8+g4fq7HdlP4agHiEXmdVHh/LEPedBaHM+pT/ZAfL9TkI6F8ke++EPSNVEcwmOY/y6LR6woJpNLw==",
+    "715018c5412f07e403e79a51da5a8b0e112b96f176e5e550f40cca508494431b.pkv": "UEtWMdnr9boJkmCf7lt2ntkeakmP1pcUKWfijyLncU7au4AAXpgmk/eeYTkPxP7wbJGqifPTnGEM9B7jAZTTm7EvM5kesvv1tMN13K2mFTfXnyiuvI0F2d81Kxv3OjsRlxtUFWDVKjfuqzRNkp+FR+lIvKEVTyEyyvTl3J/hrXKZOqcEJNalpO0DW6WXQMVVH6pyTlVetz+lKBBZL2seXXomZb1s/HDxZvycinn37Yz7cvopMSx7hjVBG7K57k5zIk32to+Cmw2fjIsSNyAx5tB6IubYbcowr+DQ0ONzjmbIyDz4vRfmwWENLXE5sBTyuRdM+sRH7m/bl4YSr9KDa/GoScZIwAO6B8VY8iC2ivtYo+f69fwM0YbMZToPrzS2cG8xvjldTDNAAODJTUPvEtKz4whT8Avej8ihXZIoxDkExN8JNJVY/VnagFvYvyNTi1eaIdyAMjfRT1bNlJm3DlLMJX5gIQ=="
+  }
+}

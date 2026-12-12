@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::StoredProfile;
 use pk_cli_core::private_file::{self, Replace};
 use pk_cli_core::{output, CliError, Paged, Reason};
 use pk_cli_documents::{fs_safe, verify_pdf, Document, DownloadBatch, SavedDocument, SkippedDocument};
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::app::Ctx;
 use crate::cli::*;
-use crate::client::{Client, Endpoints, API_LOGIN_FAILED, RATE_LIMITED, RENEWAL_FAILED, UNREACHABLE};
+use crate::client::{Client, Endpoints, Stored, API_LOGIN_FAILED, RATE_LIMITED, RENEWAL_FAILED, UNREACHABLE};
 use crate::fhir;
 use crate::portal::{self, Detail, Header, Kind, Person};
 use crate::session::SessionStore;
@@ -97,10 +97,12 @@ pub fn check_args(cli: &Cli) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(crate) fn run(ctx: &Ctx, profile: &ProfileName) -> Result<(), CliError> {
+pub(crate) fn run(ctx: &Ctx, profile: &StoredProfile) -> Result<(), CliError> {
     let store = SessionStore::open()?;
     let session = store.load(profile)?;
-    let client = Client::new(profile, session, &store, Endpoints::default())?;
+    let profiles = || ctx.profiles();
+    let stored = Stored::new(&store, profile, &profiles);
+    let client = Client::new(profile.name(), session, &stored, Endpoints::default())?;
     let mut site = Site::new(client, ctx.quiet()).with_labels(
         pk_cli_config::ConfigStore::new(BIN).with_override(ctx.cli.config.clone()),
         profile.clone(),
@@ -149,7 +151,7 @@ pub struct Site<'k> {
     quiet: bool,
     /// Where the profile's labels are kept, when the reads label the people
     /// they list ([`crate::labels::record`]).
-    labels: Option<(pk_cli_config::ConfigStore, ProfileName)>,
+    labels: Option<(pk_cli_config::ConfigStore, StoredProfile)>,
 }
 
 impl<'k> Site<'k> {
@@ -164,7 +166,7 @@ impl<'k> Site<'k> {
 
     /// Give the people each read lists the labels `profile` holds for them,
     /// and keep the people listed in its settings.
-    pub fn with_labels(mut self, store: pk_cli_config::ConfigStore, profile: ProfileName) -> Site<'k> {
+    pub fn with_labels(mut self, store: pk_cli_config::ConfigStore, profile: StoredProfile) -> Site<'k> {
         self.labels = Some((store, profile));
         self
     }
