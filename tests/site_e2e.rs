@@ -18,7 +18,7 @@ use labcorp::commands::{self, Site};
 use labcorp::session::{Session, SessionStore};
 use pk_cli_auth::vault::{KeyStore, MemoryKeys, Vault};
 use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile, NEWER_KEY};
-use pk_cli_core::CliError;
+use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::Secret;
 use pk_med_records::version::{decide, Filing};
 use pk_med_records::{Header as StreamHeader, Item, Provenance, RawResource, RecordsReader, StreamError, Trailer};
@@ -1220,6 +1220,45 @@ fn a_failed_api_login_is_asked_once_and_ends_the_run() {
     assert!(commands::ends_run(&first));
     assert_eq!(server.seen().len(), 1, "one login, no read");
     assert!(kept.0.lock().unwrap().is_empty());
+}
+
+/// An API login that stays refused: the token is renewed once and the login
+/// tried once more, or not again when the run had renewed already. Then it is
+/// exit 3 with the sign-in that replaces the session, and a later read returns
+/// it without asking again.
+#[test]
+fn an_api_login_that_stays_refused_is_exit_3_naming_the_sign_in() {
+    const LOGIN: &str = "/protected/patients/current/login";
+    for (token, expires_at, logins) in [(LIVE, FAR, 2), ("dummy-old-token", 1, 1)] {
+        for status in [401, 403] {
+            let server = Server::start();
+            server.fail_path(LOGIN, status, true);
+            let kept = Kept::default();
+            let mut s = session(token, expires_at, Some(OKTA_LIVE));
+            s.api_cookies = None;
+            let mut client = Client::new(&profile(), s, &kept, server.endpoints()).unwrap();
+            let first = client.get_json("/protected/patients/current").err().unwrap();
+            assert_eq!(first.exit_code(), 3, "{first}");
+            assert_eq!(first.reason(), Some(Reason::CredentialRefused));
+            assert!(first.message().contains(&status.to_string()), "{first}");
+            assert_eq!(
+                first.remedy(),
+                Some("labcorp auth login --browser --profile home --overwrite")
+            );
+            assert!(commands::ends_run(&first));
+            let seen = server.seen();
+            let posts = |path: &str| seen.iter().filter(|s| s.method == "POST" && s.target == path).count();
+            assert_eq!(posts(LOGIN), logins, "{token}");
+            assert_eq!(posts("/oauth2/default/v1/token"), 1, "{token}");
+            // Okta's authorize request beside them, and no read.
+            assert_eq!(seen.len(), logins + 2, "{token}");
+
+            let second = client.get_json("/protected/patients/current").err().unwrap();
+            assert_eq!(second.to_string(), first.to_string());
+            assert_eq!((second.exit_code(), second.reason()), (3, first.reason()));
+            assert_eq!(server.seen().len(), seen.len(), "asked again");
+        }
+    }
 }
 
 /// Two runs, each holding the session as it was stored, that find it needs
