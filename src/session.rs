@@ -207,10 +207,6 @@ impl SessionStore {
             .map_err(|e| remedied(e, profile.name()))
     }
 
-    /// Delete the profile's session, which is all labcorp keeps for it in the
-    /// vault. Whether there was one. By name, not by listing the vault
-    /// (`Vault::remove_owned`), so it needs no key: `profiles remove` and
-    /// `auth logout` work with the key lost and raise no keychain dialog.
     /// Exit 5 when the keychain is out of reach, which [`delete`](Self::delete)
     /// would meet only after the browser profile is gone. It reads nothing and
     /// raises no dialog.
@@ -218,6 +214,10 @@ impl SessionStore {
         self.vault.reachable()
     }
 
+    /// Delete the profile's session, which is all labcorp keeps for it in the
+    /// vault. Whether there was one. By name, not by listing the vault
+    /// (`Vault::remove_owned`), so it needs no key: `profiles remove` and
+    /// `auth logout` work with the key lost and raise no keychain dialog.
     pub fn delete(&self, profile: &StoredProfile) -> Result<bool, CliError> {
         Ok(self.vault.remove_entries(profile.storage(), &[SESSION])? > 0)
     }
