@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.4.0
+
+On cli-common v0.56.0 and medical-common v0.6.19 (from v0.55.0 and v0.6.16).
+
+- **Breaking:** a keychain that did not give the vault's key has
+  `error.reason` `key_not_read`: exit 1 for a denied dialog, exit 3 for a
+  refusal or a dialog nobody answered within labcorp's wait. A lost key is
+  `vault_key_unusable`, a keychain out of reach `keychain_unreachable` (exit
+  5). `credential_unreadable` is only a stored session that is damaged.
+- **Breaking:** `profiles remove` with the keychain out of reach changes
+  nothing (exit 5). It deleted the browser profile before it stopped, or,
+  with no session stored, removed the profile.
+
+Going back to v0.3.0 works: nothing stored changes.
+
 ## v0.3.0
 
 - **Breaking: `LABCORP_PROFILE` is no longer read.** Every command that uses a
