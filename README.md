@@ -178,7 +178,7 @@ host is exit 2 before anything is sent. `docs/api.md` lists the reads.
 | `self-update`, `completions <SHELL>` | |
 
 Every command takes `-q`, and every command but `records export --ndjson` takes `--json` (one document on stdout); the stream is that command's output, so `--json` with it is exit 2. Exit codes:
-0 ok, 2 usage, 3 auth, 4 not found, 5 upstream, 6 confirmation needed.
+0 ok, 2 usage, 3 auth, 4 not found, 5 upstream or the keychain out of reach (`keychain_unreachable`: `auth logout` and `profiles remove` change nothing then), 6 confirmation needed.
 
 ## Where things are kept
 

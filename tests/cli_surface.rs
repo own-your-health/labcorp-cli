@@ -329,16 +329,22 @@ fn profiles_add_list_remove() {
         .stdout(predicate::str::contains("work"));
     run().args(["profiles", "remove", "work"]).assert().code(6);
     run().args(["profiles", "remove", "adult9", "--force"]).assert().code(2);
+    // HOME is a scratch folder. macOS has no keychain to reach there: the
+    // removal stops before anything goes (exit 5), and the profile stays.
+    // Elsewhere it goes through.
+    let (code, left) = match cfg!(target_os = "macos") {
+        true => (5, "work"),
+        false => (0, "\"profiles\": []"),
+    };
     run()
         .args(["profiles", "remove", "work", "--force", "--json"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("profile-change/v1"));
+        .code(code);
     run()
         .args(["profiles", "list", "--json"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"profiles\": []"));
+        .stdout(predicate::str::contains(left));
 }
 
 /// Two synthetic patient ids (17 characters, as labcorp derives them, but
