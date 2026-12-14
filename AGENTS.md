@@ -15,7 +15,7 @@ Every `pk-cli-*` stays on the cli-common tag medical-common pins.
 |---|---|
 | `src/cli.rs` | the clap tree |
 | `src/app.rs` | dispatch, and the commands that need no sign-in: `profiles` (`Host`, what they remove), `config`, `info`, `completions`, `self-update` |
-| `src/auth.rs` | `auth login`, `status`, `logout` of one `--profile`, `auth reset`; the browser-profile seams |
+| `src/auth.rs` | `auth login`, `status`, `logout` of one `--profile`, `auth reset` (`reset_done`, `auth-reset/v1`'s shared fields); the browser-profile seams. `auth key` is in `src/app.rs`; it and `auth reset` refuse `--profile` |
 | `src/session.rs` | `SessionStore`: a profile's session in the vault, and the refresh lock around every write; the only code that knows where it lives |
 | `src/site.rs` | the sign-in: what the capture reads from the Chrome window, and the read that confirms it (`SESSION_CHECK_PATH`, `judge`) |
 | `src/client.rs` | the portal API reads: bearer, pacing, no redirects, answers to exit codes (`judge`), token renewal from Okta's session (`renew`); `Stored`, the session shared with other runs |
@@ -85,6 +85,9 @@ a login to the API, the renewal and the login again are three holds. Under it a 
 `captured_at` is a later sign-in, possibly another person's: it is neither
 used nor overwritten. Only `Held::Lost` may be called damaged: a keychain that
 refused, did not answer or is out of reach is an error, whatever its `reason`.
+A key read without a terminal ends after 60 seconds (exit 3, `key_not_read`):
+stop calling the command and tell the owner, since each run raises another
+dialog.
 
 Sign-in credentials for the household's accounts live in 1Password. A
 session filling a sign-in reads them with `op read` and pipes them into the
