@@ -158,6 +158,11 @@ impl SessionStore {
         SessionStore { vault, lock }
     }
 
+    /// The vault: `auth key` reads its key.
+    pub fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
     /// What is stored for the profile. An entry that can never be read is
     /// [`Held::Lost`], which names the profile and the command that removes it,
     /// never what it holds. A keychain that refused, did not answer or is out
@@ -269,7 +274,7 @@ fn remedied(e: CliError, profile: &ProfileName) -> CliError {
 }
 
 /// The error of a lost key, naming labcorp's own way out.
-fn lost_key(e: CliError) -> CliError {
+pub fn lost_key(e: CliError) -> CliError {
     match e.remedy() {
         Some(vault::REMEDY_CLEAR) => e.with_remedy(format!(
             "{BIN} auth reset removes every session and the key, for every --config; then sign in again"

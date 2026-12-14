@@ -55,7 +55,12 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   no name, no secret. A patient id is a digest of Labcorp's id and is
   handled as that id, so the file is identifying. `config show` prints how
   many people each profile has listed and labelled, not their ids or
-  labels.
+  labels. The first storage name written to it leaves a copy of the file as it
+  was beside it, `config.json.before-storage-names` (owner-only), for going
+  back to a release before.
+- A keychain dialog nobody answers: at a terminal the command waits for it;
+  without one, it ends after 60 seconds with exit 3 (`key_not_read`), and
+  `LABCORP_KEYCHAIN_WAIT` sets another wait.
 
 ## What labcorp never does
 

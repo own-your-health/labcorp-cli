@@ -80,36 +80,60 @@ pub fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
-    if let Err(e) = run(&cli) {
-        std::process::exit(output::fail(&e, cli.common.json));
+    match run(&cli) {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            // An export that failed before its stream began: after the line
+            // people read, its `--json` document as stderr's last line, for
+            // medrec to read its reason (medical-common v0.6.20). One that
+            // failed after the header ended its stream already.
+            if let Command::Records(RecordsCmd::Export(a)) = &cli.command {
+                if a.ndjson && !cli.common.json {
+                    std::process::exit(pk_med_records::fail_before_header(&e));
+                }
+            }
+            std::process::exit(output::fail(&e, cli.common.json));
+        }
     }
 }
 
-pub fn run(cli: &Cli) -> Result<(), CliError> {
+/// `auth key`: the vault's key read past every cache, with a lost key naming
+/// `auth reset`, as every other read does. Its report is printed here, and its
+/// exit code returned for `main` to end with.
+pub fn auth_key(cli: &Cli, args: &pk_cli_auth::key::KeyArgs) -> Result<i32, CliError> {
+    refuse_profile(cli.profile.profile.as_deref(), BIN, "auth key")?;
+    let store = crate::session::SessionStore::open()?;
+    let check = store.vault().check_key(args)?.map_failure(crate::session::lost_key);
+    Ok(check.emit(cli.common.json))
+}
+
+/// The command; `Ok` with the exit code to end with: a report's own (`auth
+/// key`), else 0.
+pub fn run(cli: &Cli) -> Result<i32, CliError> {
     let ctx = Ctx {
         cli,
         store: ConfigStore::new(BIN).with_override(cli.config.clone()),
     };
-    match &cli.command {
-        Command::Auth(AuthCmd::Reset { force }) => {
-            ctx.no_profile("auth reset")?;
-            crate::auth::reset(
-                *force,
-                cli.common.interactive(),
-                cli.common.json,
-                cli.common.quiet,
-                || ctx.profiles(),
-            )
-        }
-        Command::Auth(cmd) => {
-            let profile = ctx.profile()?;
-            match cmd {
-                AuthCmd::Login(args) => crate::auth::login(args, &profile, ctx.json(), ctx.quiet(), || ctx.profiles()),
-                AuthCmd::Status => crate::auth::status(&profile, ctx.json(), ctx.quiet()),
-                AuthCmd::Logout => crate::auth::logout(&profile, ctx.json(), ctx.quiet()),
-                AuthCmd::Reset { .. } => unreachable!("handled above"),
+    let done = match &cli.command {
+        Command::Auth(cmd) => match cmd {
+            AuthCmd::Key(args) => return auth_key(cli, args),
+            AuthCmd::Reset { force } => {
+                ctx.no_profile("auth reset")?;
+                crate::auth::reset(
+                    *force,
+                    cli.common.interactive(),
+                    cli.common.json,
+                    cli.common.quiet,
+                    || ctx.profiles(),
+                )
             }
-        }
+            AuthCmd::Login(args) => {
+                crate::auth::login(args, &ctx.profile()?, ctx.json(), ctx.quiet(), || ctx.profiles())
+            }
+            AuthCmd::Status => crate::auth::status(&ctx.profile()?, ctx.json(), ctx.quiet()),
+            AuthCmd::Logout => crate::auth::logout(&ctx.profile()?, ctx.json(), ctx.quiet()),
+        },
         Command::Profiles(cmd) => {
             ctx.no_profile("profiles")?;
             run_without_adopt(cmd, &Host(&ctx.store), &cli.common)
@@ -150,7 +174,8 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
             output::json(&serde_json::to_value(info()).expect("CliInfo serializes"));
             Ok(())
         }
-    }
+    };
+    done.map(|()| 0)
 }
 
 /// `info`: cli-info/v1, with the health-records/v1 and documents/v1

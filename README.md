@@ -165,7 +165,8 @@ host is exit 2 before anything is sent. `docs/api.md` lists the reads.
 | `auth login --browser --profile <NAME>` | sign in in a Chrome window; one read checks the session before it is stored (`auth-login/v1`) |
 | `auth status --profile <NAME>` | whether a session is stored and until when its token is good; sends nothing (`auth-status/v1`) |
 | `auth logout --profile <NAME>` | remove the session, then the kept browser profile (`auth-logout/v1`) |
-| `auth reset` | remove every session and the vault's key, for every `--config` (`auth-reset/v1`): the way out when the key is lost or damaged. Labcorp is not told |
+| `auth reset` | remove every session and the vault's key, for every `--config` (`auth-reset/v1`): the way out when the key is lost or damaged. Labcorp is not told. The document is the family's: `entries_removed`, and `sessions_removed`, the same count, deprecated: it goes at the next minor version; `ended_at_provider: false`; `remedy`, the command that signs in again |
+| `auth key [--no-dialog\|--wait <SECONDS>]` | read the vault's key past every cache and say whether macOS asked (`auth-key/v1`); no profile. Run it once at the screen after an install or an update and choose Always Allow |
 | `patients list` | everyone the login reads, with their labels (`patient-list/v1`) |
 | `patients label --patient <ID> (<WHO> \| --clear)` | set or clear the household's own name for one of them; makes no request (`patient-list/v1`) |
 | `results list [--patient ID] [--since D] [--until D]` | results, newest collection first (`result-list/v1`) |
@@ -178,7 +179,17 @@ host is exit 2 before anything is sent. `docs/api.md` lists the reads.
 | `self-update`, `completions <SHELL>` | |
 
 Every command takes `-q`, and every command but `records export --ndjson` takes `--json` (one document on stdout); the stream is that command's output, so `--json` with it is exit 2. Exit codes:
-0 ok, 2 usage, 3 auth, 4 not found, 5 upstream or the keychain out of reach (`keychain_unreachable`: `auth logout` and `profiles remove` change nothing then), 6 confirmation needed.
+0 ok, 1 other errors (the vault's key lost, or not given at a terminal: its dialog was denied there, or the keychain is locked), 2 usage, 3 auth, or the vault's key not given with nobody to answer (a read without a terminal that waited 60 seconds for its dialog: `LABCORP_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run it again at once, since each run raises another dialog: answer it, or run `labcorp auth key` at the screen), `profiles leftovers` with `--no-dialog` or `--wait`, and `auth key` whenever it did not get the key, 4 not found, 5 upstream or the keychain out of reach (`keychain_unreachable`: `auth logout` and `profiles remove` change nothing then), 6 confirmation needed.
+
+A key that was not given has `error.reason` `key_not_read`, whatever the exit
+code: exit 1 at a terminal, exit 3 without one past its wait, and exit 3 from
+`auth key` always (cli-common's `auth key` contract, DESIGN.md §1.4). A script
+that must tell "allow the keychain's dialog" from "sign in again" reads
+`error.reason`.
+
+`records export --ndjson` that fails before its stream begins prints the error
+line, then its `--json` error document as the last line of stderr, so medrec
+reads why; stdout stays empty.
 
 ## Where things are kept
 
@@ -193,7 +204,10 @@ Every command takes `-q`, and every command but `records export --ndjson` takes 
   names, and per profile the patient ids and labels of the people a read
   has listed. No Labcorp id, no name, no secret. A patient id is handled as
   the Labcorp id it comes from, so keep the file to yourself; `config show`
-  prints counts in place of the ids and labels.
+  prints counts in place of the ids and labels. The first storage name written
+  to it leaves a copy of the file as it was beside it,
+  `config.json.before-storage-names` (owner-only), for going back to a release
+  before.
 
 A profile's storage name is the name it was added with; a profile added by
 v0.3.0 or later has 16 random hex digits after it. A rename does not change

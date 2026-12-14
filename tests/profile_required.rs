@@ -15,6 +15,7 @@ fn commands() -> Commands {
             ("auth status", &[], Login),
             ("auth logout", &[], Login),
             ("auth reset", &[], Nothing),
+            ("auth key", &[], Nothing),
             ("patients label", &["--patient", "x", "kid1"], Login),
             ("patients list", &[], Records),
             ("records export", &["--ndjson"], Records),
